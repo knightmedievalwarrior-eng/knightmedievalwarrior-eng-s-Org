@@ -1,0 +1,79 @@
+{
+  "platform": "Lazada",
+  "validOrderCount": 5,
+  "validRecordCount": 6,
+  "totalValidPayoutLegs": 7,
+  "invalidRowCount": 2,
+  "duplicatePayoutCount": 1,
+  "totalOrderSatang": 394000,
+  "provenOrderSatang": 209000,
+  "estimatedOrderSatang": 185000,
+  "totalPayoutSatang": 195500,
+  "provenPayoutSatang": 183000,
+  "missingOrderPayoutSatang": 12500,
+  "mismatchShortfallSatang": 26000,
+  "missingExposureSatang": 223500,
+  "invalidOrderSatang": 0,
+  "invalidPayoutSatang": 0,
+  "invalidTotalSatang": 0,
+  "matchedCount": 2,
+  "mismatchCount": 2,
+  "missingPayoutCount": 1,
+  "missingOrderCount": 1,
+  "partialRefundCount": 1,
+  "unknownExceptionCount": 1,
+  "unknownExceptionKeys": ["LAZ9088123406"],
+  "breakdownSatang": {
+    "sellerDiscountSatang": 0,
+    "platformDiscountSatang": 0,
+    "voucherSubsidySatang": 0,
+    "shippingChargedSatang": 0,
+    "shippingSubsidySatang": 0,
+    "campaignFeeSatang": 0,
+    "platformFeeSatang": -3000,
+    "adsSatang": 0,
+    "refundSatang": 0,
+    "returnSatang": -19000,
+    "adjustmentSatang": 12500,
+    "taxSatang": 0,
+    "bankPayoutSatang": 0
+  },
+  "granularDeductionsSatang": {
+    "commission_fee": -3000,
+    "return": -19000,
+    "adjustment": 12500
+  },
+  "hasBankStatement": false,
+  "bankMatchedCount": 0,
+  "bankPartialCreditCount": 0,
+  "bankAmbiguousCount": 0,
+  "bankMismatchCount": 0,
+  "bankMissingCount": 0,
+  "totalBankMatchedSatang": 0,
+  "unmatchedBankLineCount": 0,
+  "unmatchedBankSatang": 0,
+  "settlements": [
+    {
+      "settlementId": "LAZ-STMT-01",
+      "orderCount": 2,
+      "payoutRowCount": 3,
+      "netSettlementSatang": 156000,
+      "bankMatchStatus": "not_provided",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": 0
+    },
+    {
+      "settlementId": "LAZ-STMT-02",
+      "orderCount": 4,
+      "payoutRowCount": 4,
+      "netSettlementSatang": 39500,
+      "bankMatchStatus": "not_provided",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": 0
+    }
+  ],
+  "invalidReasonCounts": {
+    "invalid_amount": 1,
+    "duplicate_payout": 1
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "platform": "TikTok Shop",
+  "validOrderCount": 6,
+  "validRecordCount": 8,
+  "totalValidPayoutLegs": 12,
+  "invalidRowCount": 2,
+  "duplicatePayoutCount": 1,
+  "totalOrderSatang": 514000,
+  "provenOrderSatang": 304000,
+  "estimatedOrderSatang": 210000,
+  "totalPayoutSatang": 264500,
+  "provenPayoutSatang": 246500,
+  "missingOrderPayoutSatang": 18000,
+  "mismatchShortfallSatang": 57500,
+  "missingExposureSatang": 285500,
+  "invalidOrderSatang": 45000,
+  "invalidPayoutSatang": 39000,
+  "invalidTotalSatang": 84000,
+  "matchedCount": 2,
+  "mismatchCount": 3,
+  "missingPayoutCount": 1,
+  "missingOrderCount": 2,
+  "partialRefundCount": 1,
+  "unknownExceptionCount": 1,
+  "unknownExceptionKeys": ["576890123456789006"],
+  "breakdownSatang": {
+    "sellerDiscountSatang": 0,
+    "platformDiscountSatang": 0,
+    "voucherSubsidySatang": 0,
+    "shippingChargedSatang": 0,
+    "shippingSubsidySatang": 0,
+    "campaignFeeSatang": -2250,
+    "platformFeeSatang": -5250,
+    "adsSatang": 0,
+    "refundSatang": -45000,
+    "returnSatang": 0,
+    "adjustmentSatang": 18000,
+    "taxSatang": 0,
+    "bankPayoutSatang": 0
+  },
+  "granularDeductionsSatang": {
+    "commission_fee": -3000,
+    "payment_fee": -1500,
+    "transaction_fee": -750,
+    "campaign_fee": -2250,
+    "refund": -45000,
+    "adjustment": 18000
+  },
+  "hasBankStatement": false,
+  "bankMatchedCount": 0,
+  "bankPartialCreditCount": 0,
+  "bankAmbiguousCount": 0,
+  "bankMismatchCount": 0,
+  "bankMissingCount": 0,
+  "totalBankMatchedSatang": 0,
+  "unmatchedBankLineCount": 0,
+  "unmatchedBankSatang": 0,
+  "settlements": [
+    {
+      "settlementId": "TT-STL-101",
+      "orderCount": 2,
+      "payoutRowCount": 6,
+      "netSettlementSatang": 106500,
+      "bankMatchStatus": "not_provided",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": 0
+    },
+    {
+      "settlementId": "TT-STL-102",
+      "orderCount": 1,
+      "payoutRowCount": 1,
+      "netSettlementSatang": 150000,
+      "bankMatchStatus": "not_provided",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": 0
+    },
+    {
+      "settlementId": "TT-STL-103",
+      "orderCount": 5,
+      "payoutRowCount": 5,
+      "netSettlementSatang": 8000,
+      "bankMatchStatus": "not_provided",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": 0
+    }
+  ],
+  "invalidReasonCounts": {
+    "scientific_notation": 1,
+    "duplicate_payout": 1
+  }
+}

@@ -183,6 +183,10 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
                           {f.rows.length.toLocaleString('th-TH')} แถว · {f.headers.length} คอลัมน์ ·{' '}
                           {formatFileSize(f.fileSize)}
                           {f.sheetName ? ` · ชีต "${f.sheetName}"` : ''}
+                          {f.encoding && f.format === 'csv' ? ` · ${f.encoding.toUpperCase()}` : ''}
+                          {typeof f.headerRowIndex === 'number' && f.headerRowIndex > 0
+                            ? ` · หัวตารางแถว ${f.headerRowIndex + 1}`
+                            : ''}
                         </>
                       )}
                     </div>

@@ -5,10 +5,12 @@ import type {
   BreakdownFieldKey,
   ColumnMapping,
   CsvRow,
+  DeductionType,
   EvidenceTier,
   ExceptionInfo,
   FinancialBreakdown,
   NormalizedRow,
+  ObservedDeduction,
   OrderMultiRowMode,
   ParsedCsv,
   PayoutLeg,
@@ -17,6 +19,7 @@ import type {
   ReconcileStatus,
   RowWarning,
   SettlementGroup,
+  SignRule,
 } from '../types/reconciliation';
 import { formatBaht, parseMoneyToSatang } from './csvParser';
 
@@ -345,6 +348,94 @@ export function createEmptyBreakdown(): FinancialBreakdown {
   };
 }
 
+const PURE_DEDUCTION_FIELDS = new Set<BreakdownFieldKey>([
+  'sellerDiscountSatang',
+  'platformDiscountSatang',
+  'shippingChargedSatang',
+  'campaignFeeSatang',
+  'platformFeeSatang',
+  'adsSatang',
+  'refundSatang',
+  'returnSatang',
+  'taxSatang',
+]);
+
+export const DEDUCTION_TYPE_LABELS: Record<DeductionType, string> = {
+  seller_discount: 'Seller Discount',
+  platform_discount: 'Platform Discount',
+  voucher_subsidy: 'Voucher Subsidy',
+  shipping_charged: 'Shipping Charged',
+  shipping_subsidy: 'Shipping Subsidy',
+  campaign_fee: 'Campaign/Growth Fee',
+  commission_fee: 'Commission Fee',
+  payment_fee: 'Payment Fee',
+  transaction_fee: 'Transaction Fee',
+  platform_fee: 'Platform Fee',
+  ads: 'Ads',
+  refund: 'Refund',
+  return: 'Return',
+  adjustment: 'Adjustment',
+  tax: 'Tax',
+  bank_payout: 'Bank Payout',
+};
+
+export function normalizeDeductionSign(
+  field: BreakdownFieldKey,
+  rawSatang: number,
+  sourceMode: 'wide_column' | 'long_row'
+): { normalizedSatang: number; signRule: SignRule } {
+  if (
+    sourceMode === 'wide_column' &&
+    PURE_DEDUCTION_FIELDS.has(field) &&
+    rawSatang > 0
+  ) {
+    return { normalizedSatang: -rawSatang, signRule: 'normalized' };
+  }
+  return { normalizedSatang: rawSatang, signRule: 'raw' };
+}
+
+export function resolveGranularDeductionType(
+  field: BreakdownFieldKey,
+  labelOrHeader: string
+): DeductionType {
+  if (field === 'platformFeeSatang') {
+    const lower = labelOrHeader.toLowerCase();
+    if (/commission|คอมมิชชั่น/i.test(lower)) return 'commission_fee';
+    if (/payment|ชำระเงิน/i.test(lower)) return 'payment_fee';
+    if (/transaction|ทำรายการ/i.test(lower)) return 'transaction_fee';
+    return 'platform_fee';
+  }
+  const map: Record<Exclude<BreakdownFieldKey, 'platformFeeSatang'>, DeductionType> = {
+    sellerDiscountSatang: 'seller_discount',
+    platformDiscountSatang: 'platform_discount',
+    voucherSubsidySatang: 'voucher_subsidy',
+    shippingChargedSatang: 'shipping_charged',
+    shippingSubsidySatang: 'shipping_subsidy',
+    campaignFeeSatang: 'campaign_fee',
+    adsSatang: 'ads',
+    refundSatang: 'refund',
+    returnSatang: 'return',
+    adjustmentSatang: 'adjustment',
+    taxSatang: 'tax',
+    bankPayoutSatang: 'bank_payout',
+  };
+  return map[field];
+}
+
+export function summarizeObservedDeductions(
+  deductions: ObservedDeduction[]
+): FinancialBreakdown {
+  const breakdown = createEmptyBreakdown();
+  for (const item of deductions) {
+    const field = item.breakdownField;
+    breakdown[field] += item.normalizedSatang;
+    if (!breakdown.observedFields.includes(field)) {
+      breakdown.observedFields.push(field);
+    }
+  }
+  return breakdown;
+}
+
 export function mergeBreakdowns(
   a: FinancialBreakdown,
   b: FinancialBreakdown
@@ -478,18 +569,38 @@ export function isScientificNotationRef(raw: string): boolean {
 function classifyLongRowTransaction(
   note: string,
   amountSatang: number,
-  breakdown: FinancialBreakdown,
-  breakdownCols: BreakdownColumnMap
+  rawAmount: string,
+  amountCol: string,
+  row: CsvRow,
+  fallbackFileName: string,
+  fallbackSheetName: string | undefined,
+  breakdownCols: BreakdownColumnMap,
+  deductions: ObservedDeduction[]
 ): void {
   if (!note) return;
   const lower = note.toLowerCase();
 
   const addIfUnmapped = (field: BreakdownFieldKey, value: number) => {
     if (!breakdownCols[field]) {
-      breakdown[field] += value;
-      if (!breakdown.observedFields.includes(field)) {
-        breakdown.observedFields.push(field);
-      }
+      const { normalizedSatang, signRule } = normalizeDeductionSign(
+        field,
+        value,
+        'long_row'
+      );
+      deductions.push({
+        type: resolveGranularDeductionType(field, note),
+        breakdownField: field,
+        rawLabel: note,
+        sourceFile: row.sourceFile ?? fallbackFileName,
+        sheetName: row.sheetName ?? fallbackSheetName,
+        rowNumber: row.originalRowNumber ?? row.rowNumber,
+        columnName: amountCol,
+        rawValue: rawAmount,
+        rawSatang: value,
+        normalizedSatang,
+        signRule,
+        evidenceTier: 'proven',
+      });
     }
   };
 
@@ -499,7 +610,7 @@ function classifyLongRowTransaction(
     addIfUnmapped('returnSatang', amountSatang);
   } else if (/campaign|growth|flash\s*sale|program|แคมเปญ/i.test(lower)) {
     addIfUnmapped('campaignFeeSatang', amountSatang);
-  } else if (/commission|platform\s*fee|transaction\s*fee|payment\s*fee|ค่าธรรมเนียม/i.test(lower)) {
+  } else if (/commission|platform\s*fee|transaction\s*fee|payment\s*fee|ค่าธรรมเนียม|ค่าคอมมิชชั่น/i.test(lower)) {
     addIfUnmapped('platformFeeSatang', amountSatang);
   } else if (/ads|sponsored|โฆษณา/i.test(lower)) {
     addIfUnmapped('adsSatang', amountSatang);
@@ -520,15 +631,17 @@ function classifyLongRowTransaction(
 
 function extractRowBreakdown(
   row: CsvRow,
-  csvHeaders: string[],
+  csv: ParsedCsv,
   side: 'order' | 'payout',
   amountSatang: number,
+  rawAmount: string,
+  amountCol: string,
   statusOrNote: string,
   breakdownCols: BreakdownColumnMap,
   otherSideHeaders: string[]
-): FinancialBreakdown {
-  const breakdown = createEmptyBreakdown();
-  const headerSet = new Set(csvHeaders);
+): { breakdown: FinancialBreakdown; observedDeductions: ObservedDeduction[] } {
+  const observedDeductions: ObservedDeduction[] = [];
+  const headerSet = new Set(csv.headers);
   const otherSet = new Set(otherSideHeaders);
 
   (Object.keys(breakdownCols) as BreakdownFieldKey[]).forEach((field) => {
@@ -541,18 +654,46 @@ function extractRowBreakdown(
     if (!rawVal) return;
     const parsed = parseMoneyToSatang(rawVal);
     if (parsed.satang !== null) {
-      breakdown[field] += parsed.satang;
-      if (!breakdown.observedFields.includes(field)) {
-        breakdown.observedFields.push(field);
-      }
+      const { normalizedSatang, signRule } = normalizeDeductionSign(
+        field,
+        parsed.satang,
+        'wide_column'
+      );
+      observedDeductions.push({
+        type: resolveGranularDeductionType(field, col),
+        breakdownField: field,
+        rawLabel: col,
+        sourceFile: row.sourceFile ?? csv.fileName,
+        sheetName: row.sheetName ?? csv.sheetName,
+        rowNumber: row.originalRowNumber ?? row.rowNumber,
+        columnName: col,
+        rawValue: rawVal,
+        rawSatang: parsed.satang,
+        normalizedSatang,
+        signRule,
+        evidenceTier: side === 'order' ? 'estimated' : 'proven',
+      });
     }
   });
 
   if (side === 'payout' && statusOrNote) {
-    classifyLongRowTransaction(statusOrNote, amountSatang, breakdown, breakdownCols);
+    classifyLongRowTransaction(
+      statusOrNote,
+      amountSatang,
+      rawAmount,
+      amountCol,
+      row,
+      csv.fileName,
+      csv.sheetName,
+      breakdownCols,
+      observedDeductions
+    );
   }
 
-  return breakdown;
+  return {
+    breakdown: summarizeObservedDeductions(observedDeductions),
+    observedDeductions,
+  };
 }
 
 export function validateAndNormalizeRows(
@@ -618,6 +759,7 @@ export function validateAndNormalizeRows(
         statusOrNote: extraVal || undefined,
         settlementId: settlementId || undefined,
         breakdown: createEmptyBreakdown(),
+        observedDeductions: [],
         isValid: false,
         invalidReason: 'missing_source_ref',
         validationMessage: msg,
@@ -646,6 +788,7 @@ export function validateAndNormalizeRows(
         statusOrNote: extraVal || undefined,
         settlementId: settlementId || undefined,
         breakdown: createEmptyBreakdown(),
+        observedDeductions: [],
         isValid: false,
         invalidReason: 'scientific_notation',
         validationMessage: msg,
@@ -676,6 +819,7 @@ export function validateAndNormalizeRows(
         statusOrNote: extraVal || undefined,
         settlementId: settlementId || undefined,
         breakdown: createEmptyBreakdown(),
+        observedDeductions: [],
         isValid: false,
         invalidReason: 'invalid_amount',
         validationMessage: msg,
@@ -709,6 +853,7 @@ export function validateAndNormalizeRows(
           statusOrNote: extraVal || undefined,
           settlementId: settlementId || undefined,
           breakdown: createEmptyBreakdown(),
+          observedDeductions: [],
           isValid: false,
           invalidReason: 'duplicate_payout',
           validationMessage: msg,
@@ -719,11 +864,13 @@ export function validateAndNormalizeRows(
       seenPayoutFingerprints.add(fingerprint);
     }
 
-    const breakdown = extractRowBreakdown(
+    const { breakdown, observedDeductions } = extractRowBreakdown(
       row,
-      csv.headers,
+      csv,
       side,
       parsedAmt.satang,
+      rawAmount,
+      amountCol,
       extraVal,
       breakdownCols,
       otherSideHeaders
@@ -740,6 +887,7 @@ export function validateAndNormalizeRows(
       statusOrNote: extraVal || undefined,
       settlementId: settlementId || undefined,
       breakdown,
+      observedDeductions,
       isValid: true,
       rawRow: row,
     });
@@ -803,6 +951,7 @@ interface AggregatedOrder {
   statuses: string[];
   multiSkuDeduped: boolean;
   breakdown: FinancialBreakdown;
+  observedDeductions: ObservedDeduction[];
 }
 
 interface AggregatedPayout {
@@ -816,6 +965,7 @@ interface AggregatedPayout {
   legs: PayoutLeg[];
   hasPartialRefund: boolean;
   breakdown: FinancialBreakdown;
+  observedDeductions: ObservedDeduction[];
 }
 
 function isOrderLevelTotalColumn(colName: string): boolean {
@@ -849,11 +999,11 @@ function aggregateValidOrders(
 
     let satang = 0;
     let multiSkuDeduped = false;
-    let breakdown = createEmptyBreakdown();
+    let observedDeductions: ObservedDeduction[] = [];
 
     if (rows.length === 1) {
       satang = first.amountSatang ?? 0;
-      breakdown = first.breakdown;
+      observedDeductions = [...first.observedDeductions];
     } else {
       const allSameAmount = rows.every((r) => r.amountSatang === first.amountSatang);
       const shouldDedupe =
@@ -863,12 +1013,10 @@ function aggregateValidOrders(
       if (shouldDedupe && allSameAmount) {
         satang = first.amountSatang ?? 0;
         multiSkuDeduped = true;
-        breakdown = first.breakdown;
+        observedDeductions = [...first.observedDeductions];
       } else {
         satang = rows.reduce((acc, r) => acc + (r.amountSatang ?? 0), 0);
-        for (const r of rows) {
-          breakdown = mergeBreakdowns(breakdown, r.breakdown);
-        }
+        observedDeductions = rows.flatMap((r) => r.observedDeductions);
       }
     }
 
@@ -880,7 +1028,8 @@ function aggregateValidOrders(
       dates,
       statuses,
       multiSkuDeduped,
-      breakdown,
+      breakdown: summarizeObservedDeductions(observedDeductions),
+      observedDeductions,
     });
   }
 
@@ -904,7 +1053,7 @@ function aggregateValidPayouts(
     let satang = 0;
     let hasPositive = false;
     let hasNegativeOrRefundKeyword = false;
-    let breakdown = createEmptyBreakdown();
+    const observedDeductions: ObservedDeduction[] = [];
     const legs: PayoutLeg[] = [];
 
     const parsedDates = rows
@@ -916,15 +1065,20 @@ function aggregateValidPayouts(
     for (const r of rows) {
       const amt = r.amountSatang ?? 0;
       satang += amt;
-      breakdown = mergeBreakdowns(breakdown, r.breakdown);
+      observedDeductions.push(...r.observedDeductions);
 
       if (amt > 0) hasPositive = true;
+      const isClassifiedNonRefundDeduction =
+        amt < 0 &&
+        r.observedDeductions.length > 0 &&
+        r.breakdown.refundSatang === 0 &&
+        r.breakdown.returnSatang === 0;
       if (
-        amt < 0 ||
         r.breakdown.refundSatang !== 0 ||
         r.breakdown.returnSatang !== 0 ||
         (r.statusOrNote &&
-          /refund|clawback|return|คืนเงิน|คืนสินค้า|หักคืน/i.test(r.statusOrNote))
+          /refund|clawback|return|คืนเงิน|คืนสินค้า|หักคืน/i.test(r.statusOrNote)) ||
+        (amt < 0 && !isClassifiedNonRefundDeduction)
       ) {
         hasNegativeOrRefundKeyword = true;
       }
@@ -938,6 +1092,7 @@ function aggregateValidPayouts(
 
       legs.push({
         rowNumber: r.rowNumber,
+        sourceFile: r.rawRow.sourceFile,
         settlementId: r.settlementId,
         payoutDate: r.date,
         amountSatang: amt,
@@ -963,7 +1118,8 @@ function aggregateValidPayouts(
       ),
       legs,
       hasPartialRefund: hasExplicitRefundOrReturn,
-      breakdown,
+      breakdown: summarizeObservedDeductions(observedDeductions),
+      observedDeductions,
     });
   }
 
@@ -1030,6 +1186,7 @@ function buildEvidenceBasedException(params: {
   actualSatang: number;
   diffSatang: number;
   breakdown: FinancialBreakdown;
+  observedDeductions?: ObservedDeduction[];
   hasPartialRefund: boolean;
   isCrossPeriod: boolean;
   crossPeriodReason?: string;
@@ -1046,6 +1203,7 @@ function buildEvidenceBasedException(params: {
     actualSatang,
     diffSatang,
     breakdown,
+    observedDeductions = [],
     hasPartialRefund,
     isCrossPeriod,
     crossPeriodReason,
@@ -1117,9 +1275,28 @@ function buildEvidenceBasedException(params: {
   const evidenceParts: string[] = [];
   let explainedSatang = 0;
 
-  // Check observed breakdown amounts
+  // Check observed breakdown amounts (using granular DeductionType labels for platform fees when available)
   if (breakdown.platformFeeSatang !== 0) {
-    evidenceParts.push(`Platform Fee ${formatBaht(breakdown.platformFeeSatang, true)}`);
+    const granularPlatformFees = new Map<DeductionType, number>();
+    for (const d of observedDeductions) {
+      if (d.breakdownField === 'platformFeeSatang' && d.normalizedSatang !== 0) {
+        granularPlatformFees.set(
+          d.type,
+          (granularPlatformFees.get(d.type) ?? 0) + d.normalizedSatang
+        );
+      }
+    }
+    if (granularPlatformFees.size > 0) {
+      for (const [dType, sumSatang] of granularPlatformFees.entries()) {
+        if (sumSatang !== 0) {
+          evidenceParts.push(
+            `${DEDUCTION_TYPE_LABELS[dType]} ${formatBaht(sumSatang, true)}`
+          );
+        }
+      }
+    } else {
+      evidenceParts.push(`Platform Fee ${formatBaht(breakdown.platformFeeSatang, true)}`);
+    }
     explainedSatang += breakdown.platformFeeSatang;
   }
   if (breakdown.campaignFeeSatang !== 0) {
@@ -1314,6 +1491,7 @@ function buildInvalidRecord(row: NormalizedRow, index: number): ReconciledRecord
     payoutDates: row.side === 'payout' && row.date ? [row.date] : [],
     payoutLegs: [],
     breakdown: createEmptyBreakdown(),
+    observedDeductions: [],
     exception,
     hasAnomaly: true,
     anomalyMessages: [reasonLabel],
@@ -1361,6 +1539,43 @@ function parseBankStatementRows(
   return { bankLines, warnings };
 }
 
+function referenceContainsSettlementId(
+  reference: string,
+  settlementId: string
+): boolean {
+  const refLower = reference.toLowerCase();
+  const idLower = settlementId.toLowerCase().trim();
+  if (!idLower) return false;
+  const escaped = idLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const boundaryRegex = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i');
+  return boundaryRegex.test(refLower);
+}
+
+function getExpectedBankSatang(stl: SettlementGroup): number {
+  return stl.reportedBankPayoutSatang !== 0
+    ? stl.reportedBankPayoutSatang
+    : stl.netSettlementSatang;
+}
+
+function isBankLineAmountDateCandidate(
+  stl: SettlementGroup,
+  bankLine: BankLineRecord,
+  toleranceSatang: number
+): boolean {
+  const expectedBank = getExpectedBankSatang(stl);
+  if (Math.abs(bankLine.amountSatang - expectedBank) > toleranceSatang) {
+    return false;
+  }
+  const stlDates = stl.payoutDate
+    .split(',')
+    .map((d) => parseDateString(d.trim()))
+    .filter(Boolean) as ParsedDateInfo[];
+  if (stlDates.length === 0) return true;
+  const bDate = parseDateString(bankLine.date);
+  if (!bDate) return true;
+  return stlDates.some((d) => Math.abs(bDate.epochDay - d.epochDay) <= 3);
+}
+
 function buildSettlementsAndMatchBank(
   validPayoutRows: NormalizedRow[],
   recordByKey: Map<string, ReconciledRecord>,
@@ -1386,7 +1601,7 @@ function buildSettlementsAndMatchBank(
       payoutRowCount: number;
       netSettlementSatang: number;
       reportedBankPayoutSatang: number;
-      breakdown: FinancialBreakdown;
+      observedDeductions: ObservedDeduction[];
     }
   >();
 
@@ -1409,7 +1624,7 @@ function buildSettlementsAndMatchBank(
         payoutRowCount: 0,
         netSettlementSatang: 0,
         reportedBankPayoutSatang: 0,
-        breakdown: createEmptyBreakdown(),
+        observedDeductions: [],
       };
       grouped.set(groupKey, entry);
     }
@@ -1419,7 +1634,12 @@ function buildSettlementsAndMatchBank(
     entry.payoutRowCount += 1;
     entry.netSettlementSatang += row.amountSatang ?? 0;
     entry.reportedBankPayoutSatang += row.breakdown.bankPayoutSatang;
-    entry.breakdown = mergeBreakdowns(entry.breakdown, row.breakdown);
+    const recTier =
+      recordByKey.get(normalizeReferenceKey(row.rawSourceRef))?.evidenceTier ??
+      'proven';
+    for (const d of row.observedDeductions) {
+      entry.observedDeductions.push({ ...d, evidenceTier: recTier });
+    }
   }
 
   const settlements: SettlementGroup[] = [];
@@ -1440,6 +1660,7 @@ function buildSettlementsAndMatchBank(
       settlementKey,
       settlementId: entry.settlementId,
       payoutDate,
+      bankPostingDates: [],
       orderKeys,
       orderCount: orderKeys.length,
       payoutRowCount: entry.payoutRowCount,
@@ -1451,75 +1672,106 @@ function buildSettlementsAndMatchBank(
       matchedBankLines: [],
       hasCrossPeriodOrders,
       hasPartialRefunds,
-      breakdown: entry.breakdown,
+      breakdown: summarizeObservedDeductions(entry.observedDeductions),
+      observedDeductions: entry.observedDeductions,
     });
   }
 
-  // Sort settlements chronologically (newest first or by ID)
   settlements.sort((a, b) => a.settlementId.localeCompare(b.settlementId));
 
   if (hasBankStatement && bankLines.length > 0) {
     const usedBankRows = new Set<number>();
 
-    // Pass 1: Exact Settlement ID contained in Bank Reference/Description
+    // Rule 1 & Rule 5 & Rule 7 & Rule 8: Exact settlement/reference match first
     for (const stl of settlements) {
       if (stl.settlementId.startsWith('BATCH-') || stl.settlementId === 'UNSPECIFIED') {
         continue;
       }
-      const stlLower = stl.settlementId.toLowerCase();
       const matchingLines = bankLines.filter(
         (b) =>
           !usedBankRows.has(b.rowNumber) &&
-          b.reference.toLowerCase().includes(stlLower)
+          referenceContainsSettlementId(b.reference, stl.settlementId)
       );
       if (matchingLines.length > 0) {
         let sumBank = 0;
+        const postingDateSet = new Set<string>();
         for (const bl of matchingLines) {
           usedBankRows.add(bl.rowNumber);
           bl.matchedSettlementKey = stl.settlementKey;
           sumBank += bl.amountSatang;
+          if (bl.date?.trim()) postingDateSet.add(bl.date.trim());
         }
+        const postingDates = Array.from(postingDateSet).sort();
         stl.matchedBankLines = matchingLines;
+        stl.bankPostingDates = postingDates;
+        stl.bankPostingDate = postingDates.join(', ') || undefined;
         stl.bankMatchedSatang = sumBank;
-        const expectedBank =
-          stl.reportedBankPayoutSatang !== 0
-            ? stl.reportedBankPayoutSatang
-            : stl.netSettlementSatang;
+        const expectedBank = getExpectedBankSatang(stl);
         stl.bankDiffSatang = sumBank - expectedBank;
-        stl.bankMatchStatus =
-          Math.abs(stl.bankDiffSatang) <= toleranceSatang
-            ? 'matched_exact_ref'
-            : 'bank_mismatch';
+        if (Math.abs(stl.bankDiffSatang) <= toleranceSatang) {
+          stl.bankMatchStatus = 'matched_exact_ref';
+        } else if (expectedBank > 0 && stl.bankDiffSatang < -toleranceSatang) {
+          stl.bankMatchStatus = 'partial_credit';
+        } else {
+          stl.bankMatchStatus = 'bank_mismatch';
+        }
       }
     }
 
-    // Pass 2: Fallback match by exact amount + date within ±3 days for settlements not matched by ID
-    for (const stl of settlements) {
-      if (stl.bankMatchStatus !== 'missing_in_bank') continue;
+    // Rule 2, 3, 4, 6, 7, 8: Amount + ±3 days window WITHOUT guessing on ambiguity
+    const remainingSettlements = settlements.filter(
+      (s) => s.bankMatchStatus === 'missing_in_bank'
+    );
+    const remainingBankLines = bankLines.filter((b) => !usedBankRows.has(b.rowNumber));
 
-      const expectedBank =
-        stl.reportedBankPayoutSatang !== 0
-          ? stl.reportedBankPayoutSatang
-          : stl.netSettlementSatang;
-      const stlDate = parseDateString(stl.payoutDate.split(',')[0]);
+    const stlCandidates = new Map<string, BankLineRecord[]>();
+    const bankContenders = new Map<number, SettlementGroup[]>();
 
-      const candidate = bankLines.find((b) => {
-        if (usedBankRows.has(b.rowNumber)) return false;
-        if (Math.abs(b.amountSatang - expectedBank) > toleranceSatang) return false;
-        if (!stlDate) return true;
-        const bDate = parseDateString(b.date);
-        if (!bDate) return true;
-        return Math.abs(bDate.epochDay - stlDate.epochDay) <= 3;
-      });
-
-      if (candidate) {
-        usedBankRows.add(candidate.rowNumber);
-        candidate.matchedSettlementKey = stl.settlementKey;
-        stl.matchedBankLines = [candidate];
-        stl.bankMatchedSatang = candidate.amountSatang;
-        stl.bankDiffSatang = candidate.amountSatang - expectedBank;
-        stl.bankMatchStatus = 'matched_amount_date';
+    for (const stl of remainingSettlements) {
+      const candidates = remainingBankLines.filter((b) =>
+        isBankLineAmountDateCandidate(stl, b, toleranceSatang)
+      );
+      stlCandidates.set(stl.settlementKey, candidates);
+      for (const b of candidates) {
+        const list = bankContenders.get(b.rowNumber);
+        if (list) list.push(stl);
+        else bankContenders.set(b.rowNumber, [stl]);
       }
+    }
+
+    for (const stl of remainingSettlements) {
+      const candidates = stlCandidates.get(stl.settlementKey) ?? [];
+      if (candidates.length === 0) {
+        // Rule 6: remains missing_in_bank
+        continue;
+      }
+
+      if (candidates.length === 1) {
+        const candidate = candidates[0];
+        const contenders = bankContenders.get(candidate.rowNumber) ?? [];
+        // Rule 3: Match heuristically ONLY when 1-to-1 unique and unused
+        if (contenders.length === 1 && !usedBankRows.has(candidate.rowNumber)) {
+          usedBankRows.add(candidate.rowNumber);
+          candidate.matchedSettlementKey = stl.settlementKey;
+          const postingDates = candidate.date?.trim() ? [candidate.date.trim()] : [];
+          stl.matchedBankLines = [candidate];
+          stl.bankPostingDates = postingDates;
+          stl.bankPostingDate = postingDates.join(', ') || undefined;
+          stl.bankMatchedSatang = candidate.amountSatang;
+          stl.bankDiffSatang = candidate.amountSatang - getExpectedBankSatang(stl);
+          stl.bankMatchStatus = 'matched_amount_date';
+          continue;
+        }
+      }
+
+      // Rule 4: Multiple bank candidates OR multiple competing settlements -> ambiguous (never pick first row!)
+      stl.bankMatchStatus = 'ambiguous_amount_date';
+      stl.candidateBankLines = candidates;
+      stl.matchedBankLines = [];
+      stl.bankPostingDates = [];
+      stl.bankPostingDate = undefined;
+      stl.bankMatchedSatang = 0;
+      stl.bankDiffSatang = -getExpectedBankSatang(stl);
     }
 
     const unmatchedBankLines = bankLines.filter((b) => !usedBankRows.has(b.rowNumber));
@@ -1652,10 +1904,11 @@ export function reconcileData(
     totalPayoutSatang += actualSatang;
     missingExposureSatang += missingSatang;
 
-    const combinedBreakdown = mergeBreakdowns(
-      orderSide?.breakdown ?? createEmptyBreakdown(),
-      payoutSide?.breakdown ?? createEmptyBreakdown()
-    );
+    const observedDeductions: ObservedDeduction[] = [
+      ...(orderSide?.observedDeductions ?? []),
+      ...(payoutSide?.observedDeductions ?? []),
+    ].map((d) => ({ ...d, evidenceTier }));
+    const combinedBreakdown = summarizeObservedDeductions(observedDeductions);
     breakdownTotals = mergeBreakdowns(breakdownTotals, combinedBreakdown);
 
     const hasPartialRefund = Boolean(
@@ -1680,6 +1933,7 @@ export function reconcileData(
       actualSatang,
       diffSatang,
       breakdown: combinedBreakdown,
+      observedDeductions,
       hasPartialRefund,
       isCrossPeriod: crossPeriod.isCrossPeriod,
       crossPeriodReason: crossPeriod.reason,
@@ -1727,6 +1981,7 @@ export function reconcileData(
       payoutDates: payoutSide?.dates ?? [],
       payoutLegs: payoutSide?.legs ?? [],
       breakdown: combinedBreakdown,
+      observedDeductions,
       multiSkuDeduped: orderSide?.multiSkuDeduped,
       hasPartialRefund,
       isCrossPeriod: crossPeriod.isCrossPeriod,
@@ -1790,6 +2045,12 @@ export function reconcileData(
       s.bankMatchStatus === 'matched_exact_ref' ||
       s.bankMatchStatus === 'matched_amount_date'
   ).length;
+  const bankPartialCreditCount = settlements.filter(
+    (s) => s.bankMatchStatus === 'partial_credit'
+  ).length;
+  const bankAmbiguousCount = settlements.filter(
+    (s) => s.bankMatchStatus === 'ambiguous_amount_date'
+  ).length;
   const bankMismatchCount = settlements.filter(
     (s) => s.bankMatchStatus === 'bank_mismatch'
   ).length;
@@ -1851,6 +2112,8 @@ export function reconcileData(
       hasBankStatement,
       totalSettlements: settlements.length,
       bankMatchedCount,
+      bankPartialCreditCount,
+      bankAmbiguousCount,
       bankMismatchCount,
       bankMissingCount,
       totalBankMatchedSatang,

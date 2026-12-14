@@ -1,0 +1,111 @@
+{
+  "platform": "Shopee",
+  "validOrderCount": 9,
+  "validRecordCount": 11,
+  "totalValidPayoutLegs": 11,
+  "invalidRowCount": 5,
+  "duplicatePayoutCount": 1,
+  "totalOrderSatang": 518000,
+  "provenOrderSatang": 469000,
+  "estimatedOrderSatang": 49000,
+  "totalPayoutSatang": 439800,
+  "provenPayoutSatang": 426800,
+  "missingOrderPayoutSatang": 13000,
+  "mismatchShortfallSatang": 42200,
+  "missingExposureSatang": 104200,
+  "invalidOrderSatang": 74900,
+  "invalidPayoutSatang": 59000,
+  "invalidTotalSatang": 133900,
+  "matchedCount": 5,
+  "mismatchCount": 3,
+  "missingPayoutCount": 1,
+  "missingOrderCount": 2,
+  "partialRefundCount": 1,
+  "unknownExceptionCount": 1,
+  "unknownExceptionKeys": ["261201SHP0006"],
+  "breakdownSatang": {
+    "sellerDiscountSatang": 0,
+    "platformDiscountSatang": 0,
+    "voucherSubsidySatang": 0,
+    "shippingChargedSatang": 0,
+    "shippingSubsidySatang": 0,
+    "campaignFeeSatang": -1700,
+    "platformFeeSatang": -4250,
+    "adsSatang": 0,
+    "refundSatang": -30000,
+    "returnSatang": 0,
+    "adjustmentSatang": 13000,
+    "taxSatang": -250,
+    "bankPayoutSatang": 0
+  },
+  "granularDeductionsSatang": {
+    "platform_fee": -4250,
+    "campaign_fee": -1700,
+    "tax": -250,
+    "voucher_subsidy": 0,
+    "refund": -30000,
+    "adjustment": 13000
+  },
+  "hasBankStatement": true,
+  "bankMatchedCount": 1,
+  "bankPartialCreditCount": 1,
+  "bankAmbiguousCount": 2,
+  "bankMismatchCount": 0,
+  "bankMissingCount": 1,
+  "totalBankMatchedSatang": 302800,
+  "unmatchedBankLineCount": 3,
+  "unmatchedBankSatang": 112000,
+  "settlements": [
+    {
+      "settlementId": "SHP-STL-01",
+      "orderCount": 3,
+      "payoutRowCount": 3,
+      "netSettlementSatang": 257800,
+      "bankMatchStatus": "matched_exact_ref",
+      "bankMatchedSatang": 257800,
+      "bankDiffSatang": 0
+    },
+    {
+      "settlementId": "SHP-STL-02",
+      "orderCount": 4,
+      "payoutRowCount": 4,
+      "netSettlementSatang": 52000,
+      "bankMatchStatus": "partial_credit",
+      "bankMatchedSatang": 45000,
+      "bankDiffSatang": -7000
+    },
+    {
+      "settlementId": "SHP-STL-03",
+      "orderCount": 1,
+      "payoutRowCount": 1,
+      "netSettlementSatang": 50000,
+      "bankMatchStatus": "ambiguous_amount_date",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": -50000
+    },
+    {
+      "settlementId": "SHP-STL-04",
+      "orderCount": 1,
+      "payoutRowCount": 1,
+      "netSettlementSatang": 50000,
+      "bankMatchStatus": "ambiguous_amount_date",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": -50000
+    },
+    {
+      "settlementId": "SHP-STL-05",
+      "orderCount": 2,
+      "payoutRowCount": 2,
+      "netSettlementSatang": 30000,
+      "bankMatchStatus": "missing_in_bank",
+      "bankMatchedSatang": 0,
+      "bankDiffSatang": -30000
+    }
+  ],
+  "invalidReasonCounts": {
+    "missing_source_ref": 1,
+    "invalid_amount": 2,
+    "scientific_notation": 1,
+    "duplicate_payout": 1
+  }
+}

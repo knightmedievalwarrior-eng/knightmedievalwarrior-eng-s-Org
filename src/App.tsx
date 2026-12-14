@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Database, Loader2, RotateCcw, ShieldCheck } from 'lucide-react';
+import { AppErrorBanner } from './components/AppErrorBanner';
 import { ColumnMappingPanel } from './components/ColumnMappingPanel';
 import { FileDropZone } from './components/FileDropZone';
+import { FileScanPreviewModal } from './components/FileScanPreviewModal';
 import { ReconciliationTable } from './components/ReconciliationTable';
 import { SummaryMetrics } from './components/SummaryMetrics';
 import {
@@ -13,30 +15,40 @@ import {
   DEMO_PAYOUT_FILENAME,
 } from './data/demoDataset';
 import type {
+  AppError,
   ColumnMapping,
   MappingRecipe,
   ParsedCsv,
+  PendingFileImport,
   ReconcileResult,
   StatusFilter,
 } from './types/reconciliation';
 import { mergeParsedFiles, parseCsvText } from './utils/csvParser';
 import {
+  createPendingFileImport,
+  extractConfirmedSheetsFromFiles,
+  resolveRecipeConfirmedSheet,
+} from './utils/importWorkflow';
+import {
   applyRecipeToCurrentHeaders,
-  clearSessionFromIndexedDb,
-  deleteRecipeFromIndexedDb,
+  clearSessionWithResult,
+  deleteRecipeWithResult,
   detectSchemaDrift,
-  listRecipesFromIndexedDb,
-  loadSessionFromIndexedDb,
-  saveRecipeToIndexedDb,
-  saveSessionToIndexedDb,
+  listRecipesWithResult,
+  loadSessionWithResult,
+  saveRecipeWithResult,
+  saveSessionWithResult,
 } from './utils/indexedDbStorage';
+import { createReconcileCoordinator } from './utils/reconcileCoordinator';
 import {
   autoDetectMapping,
   createEmptyBreakdownCols,
 } from './utils/reconcileEngine';
 import {
-  parseFilesInWorker,
+  parseSelectedSheetInWorker,
   reconcileInWorker,
+  rescanBufferInWorker,
+  scanFilesInWorker,
 } from './utils/workerClient';
 
 const EMPTY_MAPPING: ColumnMapping = {
@@ -75,8 +87,36 @@ export default function App() {
   const [recipes, setRecipes] = useState<MappingRecipe[]>([]);
   const [activeRecipeId, setActiveRecipeId] = useState<string | null>(null);
   const [reconcileResult, setReconcileResult] = useState<ReconcileResult | null>(null);
+  const [pendingImports, setPendingImports] = useState<PendingFileImport[]>([]);
+  const [isPreviewWorking, setIsPreviewWorking] = useState(false);
+  const [appError, setAppError] = useState<AppError | null>(null);
+  const [reconcileRetryNonce, setReconcileRetryNonce] = useState(0);
+  const [restoreRetryNonce, setRestoreRetryNonce] = useState(0);
 
-  const reconcileReqSeq = useRef(0);
+  const nextImportIdRef = useRef(1);
+  const lastFailedParseRef = useRef<{
+    files: File[];
+    side: 'order' | 'payout' | 'bank';
+  } | null>(null);
+  const lastFailedPersistRef = useRef<(() => Promise<void>) | null>(null);
+  const coordinatorRef = useRef<ReturnType<typeof createReconcileCoordinator> | null>(null);
+
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = createReconcileCoordinator({
+      onStateChange: (state) => {
+        setIsReconciling(state.isReconciling);
+        setReconcileResult(state.reconcileResult);
+        if (state.appError) {
+          console.error('[App] Reconciliation error:', state.appError.technicalDetail);
+          setAppError(state.appError);
+        } else if (!state.preserveNonReconcileError) {
+          setAppError(null);
+        } else {
+          setAppError((prev) => (prev?.stage === 'reconcile' ? null : prev));
+        }
+      },
+    });
+  }
 
   // Merge multi-file arrays deterministically
   const orderCsv = useMemo(() => mergeParsedFiles(orderFiles, 'order'), [orderFiles]);
@@ -87,12 +127,14 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     async function restore() {
-      const [savedRecipes, savedSession] = await Promise.all([
-        listRecipesFromIndexedDb(),
-        loadSessionFromIndexedDb(),
+      setAppError(null);
+      const [recipesRes, sessionRes] = await Promise.all([
+        listRecipesWithResult(),
+        loadSessionWithResult(),
       ]);
       if (cancelled) return;
-      setRecipes(savedRecipes);
+      setRecipes(recipesRes.data ?? []);
+      const savedSession = sessionRes.data;
       if (savedSession) {
         setOrderFiles(savedSession.orderFiles ?? []);
         setPayoutFiles(savedSession.payoutFiles ?? []);
@@ -103,13 +145,30 @@ export default function App() {
         }
         setActiveRecipeId(savedSession.activeRecipeId ?? null);
       }
+      if (
+        (!recipesRes.ok && !recipesRes.unavailable) ||
+        (!sessionRes.ok && !sessionRes.unavailable)
+      ) {
+        const detail = [recipesRes.error, sessionRes.error]
+          .filter(Boolean)
+          .join(' | ');
+        console.error('[App] IndexedDB restore error:', detail);
+        setAppError({
+          stage: 'restore',
+          message:
+            'ไม่สามารถกู้คืนข้อมูล Session หรือ Recipe จาก IndexedDB ได้ คุณยังสามารถอัปโหลดไฟล์ใหม่เพื่อใช้งานต่อได้',
+          retryable: true,
+          relatedTarget: 'ขั้นตอน: กู้คืนข้อมูลจากเบราว์เซอร์ (IndexedDB)',
+          technicalDetail: detail,
+        });
+      }
       setIsRestored(true);
     }
-    restore();
+    void restore();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [restoreRetryNonce]);
 
   // Persist large session to IndexedDB (never localStorage)
   useEffect(() => {
@@ -117,8 +176,8 @@ export default function App() {
     if (orderFiles.length === 0 && payoutFiles.length === 0 && bankFiles.length === 0) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      void saveSessionToIndexedDb({
+    const persistSessionNow = async () => {
+      const res = await saveSessionWithResult({
         orderFiles,
         payoutFiles,
         bankFiles,
@@ -126,6 +185,22 @@ export default function App() {
         toleranceSatang,
         activeRecipeId,
       });
+      if (!res.ok && !res.unavailable) {
+        console.error('[App] IndexedDB persist error:', res.error);
+        lastFailedPersistRef.current = persistSessionNow;
+        setAppError({
+          stage: 'persist',
+          message:
+            'ไม่สามารถบันทึก Session ลง IndexedDB บนเครื่องได้ (พื้นที่จัดเก็บอาจเต็มหรือถูกบล็อก) ผลลัพธ์บนหน้าจอยังใช้งานและ Export ได้ตามปกติ',
+          retryable: true,
+          relatedTarget: 'ขั้นตอน: บันทึก Session ลง IndexedDB',
+          technicalDetail: res.error,
+        });
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      void persistSessionNow();
     }, 250);
     return () => window.clearTimeout(timer);
   }, [isRestored, orderFiles, payoutFiles, bankFiles, mapping, toleranceSatang, activeRecipeId]);
@@ -169,29 +244,106 @@ export default function App() {
     }
   };
 
+  const commitParsedFilesToSide = (
+    parsedFiles: ParsedCsv[],
+    side: 'order' | 'payout' | 'bank'
+  ) => {
+    const sideLabel =
+      side === 'order' ? 'Order' : side === 'payout' ? 'Payout' : 'Bank Statement';
+
+    if (side === 'order') {
+      const nextOrder = [...orderFiles, ...parsedFiles];
+      setOrderFiles(nextOrder);
+      recomputeMappingForFiles(nextOrder, payoutFiles, bankFiles);
+    } else if (side === 'payout') {
+      const nextPayout = [...payoutFiles, ...parsedFiles];
+      setPayoutFiles(nextPayout);
+      recomputeMappingForFiles(orderFiles, nextPayout, bankFiles);
+    } else {
+      const nextBank = [...bankFiles, ...parsedFiles];
+      setBankFiles(nextBank);
+      recomputeMappingForFiles(orderFiles, payoutFiles, nextBank);
+    }
+
+    const brokenFiles = parsedFiles.filter((f) => Boolean(f.fatalError));
+    if (brokenFiles.length > 0) {
+      coordinatorRef.current?.invalidate();
+      const detail = brokenFiles
+        .map((f) => `${f.fileName}: ${f.fatalError}`)
+        .join(' | ');
+      console.error('[App] Parse fatalError:', detail);
+      setAppError({
+        stage: 'parse',
+        message: `ไม่สามารถอ่านไฟล์ฝั่ง ${sideLabel} ได้ (${brokenFiles.map((f) => f.fileName).join(', ')}): ${brokenFiles[0].fatalError}`,
+        retryable: false,
+        relatedTarget: `ไฟล์ฝั่ง ${sideLabel}: ${brokenFiles.map((f) => f.fileName).join(', ')}`,
+        technicalDetail: detail,
+      });
+    }
+  };
+
   const handleAddFiles = async (
     files: File[],
     side: 'order' | 'payout' | 'bank'
   ) => {
+    const sideLabel =
+      side === 'order' ? 'Order' : side === 'payout' ? 'Payout' : 'Bank Statement';
+    const fileLabel = files.map((f) => f.name).join(', ');
+
+    setAppError(null);
     if (side === 'order') setIsLoadingOrder(true);
     if (side === 'payout') setIsLoadingPayout(true);
     if (side === 'bank') setIsLoadingBank(true);
 
     try {
-      const { parsedFiles } = await parseFilesInWorker(files, side);
-      if (side === 'order') {
-        const nextOrder = [...orderFiles, ...parsedFiles];
-        setOrderFiles(nextOrder);
-        recomputeMappingForFiles(nextOrder, payoutFiles, bankFiles);
-      } else if (side === 'payout') {
-        const nextPayout = [...payoutFiles, ...parsedFiles];
-        setPayoutFiles(nextPayout);
-        recomputeMappingForFiles(orderFiles, nextPayout, bankFiles);
-      } else {
-        const nextBank = [...bankFiles, ...parsedFiles];
-        setBankFiles(nextBank);
-        recomputeMappingForFiles(orderFiles, payoutFiles, nextBank);
+      const scannedItems = await scanFilesInWorker(files, side);
+      lastFailedParseRef.current = null;
+
+      const autoConfirmedFiles: ParsedCsv[] = [];
+      const toQueue: PendingFileImport[] = [];
+
+      for (const item of scannedItems) {
+        const recipeMatch = resolveRecipeConfirmedSheet(item.scanResult, activeRecipe);
+        if (recipeMatch.autoConfirm && recipeMatch.sheetName) {
+          const parsed = await parseSelectedSheetInWorker(
+            item.buffer,
+            item.fileName,
+            item.fileSize,
+            side,
+            recipeMatch.sheetName,
+            recipeMatch.headerRowIndex
+          );
+          autoConfirmedFiles.push(parsed);
+        } else {
+          const id = `imp_${nextImportIdRef.current++}`;
+          toQueue.push(createPendingFileImport(id, item.buffer, item.scanResult));
+        }
       }
+
+      if (autoConfirmedFiles.length > 0) {
+        commitParsedFilesToSide(autoConfirmedFiles, side);
+      }
+
+      if (toQueue.length > 0) {
+        setPendingImports((prev) => [...prev, ...toQueue]);
+      }
+    } catch (err) {
+      coordinatorRef.current?.invalidate();
+      lastFailedParseRef.current = { files, side };
+      const detail =
+        err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
+          ? err.detail
+          : err instanceof Error
+            ? `${err.name}: ${err.message}`
+            : String(err);
+      console.error('[App] Scan worker failure:', detail);
+      setAppError({
+        stage: 'parse',
+        message: `เกิดข้อผิดพลาดขณะสแกนไฟล์ฝั่ง ${sideLabel}${fileLabel ? ` (${fileLabel})` : ''}: ${err instanceof Error && err.message ? err.message : 'ไม่สามารถอ่านไฟล์ได้'}`,
+        retryable: true,
+        relatedTarget: `ไฟล์ฝั่ง ${sideLabel}${fileLabel ? `: ${fileLabel}` : ''}`,
+        technicalDetail: detail,
+      });
     } finally {
       if (side === 'order') setIsLoadingOrder(false);
       if (side === 'payout') setIsLoadingPayout(false);
@@ -199,7 +351,120 @@ export default function App() {
     }
   };
 
+  const handleSelectPreviewSheet = (importId: string, sheetName: string) => {
+    setPendingImports((prev) =>
+      prev.map((item) => {
+        if (item.id !== importId) return item;
+        const cand = item.scanResult.candidates.find((c) => c.sheetName === sheetName);
+        return {
+          ...item,
+          selectedSheetName: sheetName,
+          headerRowIndex: cand?.headerRowIndex ?? 0,
+        };
+      })
+    );
+  };
+
+  const handleChangePreviewHeaderRow = async (
+    importId: string,
+    sheetName: string,
+    nextHeaderRowIndex: number
+  ) => {
+    const target = pendingImports.find((item) => item.id === importId);
+    if (!target || nextHeaderRowIndex < 0) return;
+
+    setIsPreviewWorking(true);
+    try {
+      const updatedScan = await rescanBufferInWorker(
+        target.buffer,
+        target.scanResult.fileName,
+        target.scanResult.fileSize,
+        target.side,
+        { [sheetName]: nextHeaderRowIndex }
+      );
+      setPendingImports((prev) =>
+        prev.map((item) =>
+          item.id === importId
+            ? {
+                ...item,
+                scanResult: updatedScan,
+                selectedSheetName: sheetName,
+                headerRowIndex: nextHeaderRowIndex,
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      const detail =
+        err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
+          ? err.detail
+          : err instanceof Error
+            ? `${err.name}: ${err.message}`
+            : String(err);
+      setAppError({
+        stage: 'parse',
+        message: `ไม่สามารถคำนวณตัวอย่างแถวหัวตารางใหม่สำหรับ ${target.scanResult.fileName} ได้`,
+        retryable: false,
+        relatedTarget: `ไฟล์: ${target.scanResult.fileName}`,
+        technicalDetail: detail,
+      });
+    } finally {
+      setIsPreviewWorking(false);
+    }
+  };
+
+  const handleConfirmPreviewImport = async (
+    importId: string,
+    sheetName: string,
+    headerRowIndex: number
+  ) => {
+    const target = pendingImports.find((item) => item.id === importId);
+    if (!target) return;
+
+    setAppError(null);
+    setIsPreviewWorking(true);
+    try {
+      const parsed = await parseSelectedSheetInWorker(
+        target.buffer,
+        target.scanResult.fileName,
+        target.scanResult.fileSize,
+        target.side,
+        target.scanResult.format === 'xlsx' ? sheetName : undefined,
+        headerRowIndex
+      );
+      setPendingImports((prev) => prev.filter((item) => item.id !== importId));
+      commitParsedFilesToSide([parsed], target.side);
+    } catch (err) {
+      coordinatorRef.current?.invalidate();
+      const detail =
+        err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
+          ? err.detail
+          : err instanceof Error
+            ? `${err.name}: ${err.message}`
+            : String(err);
+      console.error('[App] Parse selected sheet failure:', detail);
+      setAppError({
+        stage: 'parse',
+        message: `ไม่สามารถนำเข้าไฟล์ ${target.scanResult.fileName}${sheetName ? ` (ชีต ${sheetName})` : ''} ได้: ${err instanceof Error && err.message ? err.message : 'เกิดข้อผิดพลาด'}`,
+        retryable: false,
+        relatedTarget: `ไฟล์: ${target.scanResult.fileName}`,
+        technicalDetail: detail,
+      });
+    } finally {
+      setIsPreviewWorking(false);
+    }
+  };
+
+  const handleCancelPreviewImport = (importId: string) => {
+    setPendingImports((prev) => prev.filter((item) => item.id !== importId));
+  };
+
+  const handleCancelAllPreviewImports = () => {
+    setPendingImports([]);
+  };
+
   const handleRemoveFile = (side: 'order' | 'payout' | 'bank', idx: number) => {
+    setAppError(null);
     if (side === 'order') {
       const next = orderFiles.filter((_, i) => i !== idx);
       setOrderFiles(next);
@@ -216,6 +481,7 @@ export default function App() {
   };
 
   const handleClearSide = (side: 'order' | 'payout' | 'bank') => {
+    setAppError(null);
     if (side === 'order') {
       setOrderFiles([]);
       recomputeMappingForFiles([], payoutFiles, bankFiles);
@@ -231,6 +497,7 @@ export default function App() {
   };
 
   const handleLoadDemo = () => {
+    setAppError(null);
     const demoOrder = parseCsvText(
       DEMO_ORDER_CSV,
       DEMO_ORDER_FILENAME,
@@ -260,20 +527,40 @@ export default function App() {
   };
 
   const handleResetAll = () => {
+    coordinatorRef.current?.invalidate(true);
     setOrderFiles([]);
     setPayoutFiles([]);
     setBankFiles([]);
+    setPendingImports([]);
     setMapping(EMPTY_MAPPING);
     setStatusFilter('all');
     setActiveView('orders');
     setActiveRecipeId(null);
     setReconcileResult(null);
-    void clearSessionFromIndexedDb();
+    setAppError(null);
+    void clearSessionWithResult().then((res) => {
+      if (!res.ok && !res.unavailable) {
+        console.error('[App] Failed to clear IndexedDB session:', res.error);
+        setAppError({
+          stage: 'persist',
+          message: 'ล้างข้อมูลบนหน้าจอแล้ว แต่ไม่สามารถลบ Session เก่าออกจาก IndexedDB ได้',
+          retryable: false,
+          relatedTarget: 'ขั้นตอน: ล้าง Session ใน IndexedDB',
+          technicalDetail: res.error,
+        });
+      }
+    });
   };
 
   const handleSaveRecipe = async (name: string) => {
     if (!orderCsv || !payoutCsv) return;
+    setAppError(null);
     const now = Date.now();
+    const confirmedSheets = extractConfirmedSheetsFromFiles(
+      orderFiles,
+      payoutFiles,
+      bankFiles
+    );
     const recipe: MappingRecipe = {
       id: `rcp_${now}`,
       name,
@@ -284,16 +571,36 @@ export default function App() {
         payoutHeaders: payoutCsv.headers,
         bankHeaders: bankCsv?.headers ?? [],
       },
+      confirmedSheets,
       createdAt: now,
       updatedAt: now,
     };
-    await saveRecipeToIndexedDb(recipe);
-    setRecipes((prev) => [recipe, ...prev]);
-    setActiveRecipeId(recipe.id);
+    const persistFn = async () => {
+      const res = await saveRecipeWithResult(recipe);
+      if (!res.ok && !res.unavailable) {
+        console.error('[App] Failed to save recipe:', res.error);
+        lastFailedPersistRef.current = persistFn;
+        setAppError({
+          stage: 'persist',
+          message: `ไม่สามารถบันทึก Mapping Recipe "${name}" ลง IndexedDB ได้`,
+          retryable: true,
+          relatedTarget: `Recipe: ${name}`,
+          technicalDetail: res.error,
+        });
+        return;
+      }
+      setRecipes((prev) => [recipe, ...prev.filter((r) => r.id !== recipe.id)]);
+      setActiveRecipeId(recipe.id);
+    };
+    await persistFn();
   };
 
   const handleUpdateActiveRecipe = async () => {
     if (!activeRecipe || !orderCsv || !payoutCsv) return;
+    setAppError(null);
+    const confirmedSheets =
+      extractConfirmedSheetsFromFiles(orderFiles, payoutFiles, bankFiles) ??
+      activeRecipe.confirmedSheets;
     const updated: MappingRecipe = {
       ...activeRecipe,
       mapping,
@@ -303,13 +610,30 @@ export default function App() {
         payoutHeaders: payoutCsv.headers,
         bankHeaders: bankCsv?.headers ?? [],
       },
+      confirmedSheets,
       updatedAt: Date.now(),
     };
-    await saveRecipeToIndexedDb(updated);
-    setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    const persistFn = async () => {
+      const res = await saveRecipeWithResult(updated);
+      if (!res.ok && !res.unavailable) {
+        console.error('[App] Failed to update recipe:', res.error);
+        lastFailedPersistRef.current = persistFn;
+        setAppError({
+          stage: 'persist',
+          message: `ไม่สามารถอัปเดต Mapping Recipe "${updated.name}" ลง IndexedDB ได้`,
+          retryable: true,
+          relatedTarget: `Recipe: ${updated.name}`,
+          technicalDetail: res.error,
+        });
+        return;
+      }
+      setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    };
+    await persistFn();
   };
 
   const handleSelectRecipe = (recipeId: string) => {
+    setAppError(null);
     if (!recipeId) {
       setActiveRecipeId(null);
       setMapping(autoDetectMapping(orderCsv, payoutCsv, bankCsv));
@@ -332,41 +656,83 @@ export default function App() {
   };
 
   const handleDeleteRecipe = async (recipeId: string) => {
-    await deleteRecipeFromIndexedDb(recipeId);
-    setRecipes((prev) => prev.filter((r) => r.id !== recipeId));
-    if (activeRecipeId === recipeId) {
-      setActiveRecipeId(null);
-    }
+    setAppError(null);
+    const persistFn = async () => {
+      const res = await deleteRecipeWithResult(recipeId);
+      if (!res.ok && !res.unavailable) {
+        console.error('[App] Failed to delete recipe:', res.error);
+        lastFailedPersistRef.current = persistFn;
+        setAppError({
+          stage: 'persist',
+          message: 'ไม่สามารถลบ Mapping Recipe ออกจาก IndexedDB ได้',
+          retryable: true,
+          relatedTarget: `Recipe ID: ${recipeId}`,
+          technicalDetail: res.error,
+        });
+        return;
+      }
+      setRecipes((prev) => prev.filter((r) => r.id !== recipeId));
+      if (activeRecipeId === recipeId) {
+        setActiveRecipeId(null);
+      }
+    };
+    await persistFn();
   };
 
   const bothValid = Boolean(
     orderCsv && !orderCsv.fatalError && payoutCsv && !payoutCsv.fatalError
   );
+  const hasBankFatalError = Boolean(bankCsv?.fatalError);
 
   // Run reconciliation inside Web Worker so 50k+ rows never freeze UI
   useEffect(() => {
-    if (!bothValid || !orderCsv || !payoutCsv) {
-      setReconcileResult(null);
-      setIsReconciling(false);
+    if (!bothValid || !orderCsv || !payoutCsv || hasBankFatalError) {
+      coordinatorRef.current?.invalidate();
       return;
     }
 
-    const reqId = ++reconcileReqSeq.current;
-    setIsReconciling(true);
+    const fileNames = [
+      ...orderFiles.map((f) => f.fileName),
+      ...payoutFiles.map((f) => f.fileName),
+      ...bankFiles.map((f) => f.fileName),
+    ]
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(', ');
 
-    reconcileInWorker(orderCsv, payoutCsv, mapping, toleranceSatang, bankCsv)
-      .then((res) => {
-        if (reconcileReqSeq.current === reqId) {
-          setReconcileResult(res);
-          setIsReconciling(false);
-        }
-      })
-      .catch(() => {
-        if (reconcileReqSeq.current === reqId) {
-          setIsReconciling(false);
-        }
-      });
-  }, [bothValid, orderCsv, payoutCsv, bankCsv, mapping, toleranceSatang]);
+    void coordinatorRef.current?.run(
+      () => reconcileInWorker(orderCsv, payoutCsv, mapping, toleranceSatang, bankCsv),
+      fileNames ? `ไฟล์: ${fileNames}` : 'ขั้นตอน: ประมวลผลกระทบยอด (Web Worker)'
+    );
+  }, [
+    bothValid,
+    hasBankFatalError,
+    orderCsv,
+    payoutCsv,
+    bankCsv,
+    orderFiles,
+    payoutFiles,
+    bankFiles,
+    mapping,
+    toleranceSatang,
+    reconcileRetryNonce,
+  ]);
+
+  const handleRetryAppError = () => {
+    if (!appError) return;
+    const stage = appError.stage;
+    setAppError(null);
+    if (stage === 'parse' && lastFailedParseRef.current) {
+      const { files, side } = lastFailedParseRef.current;
+      void handleAddFiles(files, side);
+    } else if (stage === 'reconcile') {
+      setReconcileRetryNonce((n) => n + 1);
+    } else if (stage === 'restore') {
+      setRestoreRetryNonce((n) => n + 1);
+    } else if (stage === 'persist' && lastFailedPersistRef.current) {
+      void lastFailedPersistRef.current();
+    }
+  };
 
   const hasRequiredMapping = Boolean(
     mapping.orderKeyCol &&
@@ -467,6 +833,15 @@ export default function App() {
           </div>
         </div>
 
+        {/* Fatal / Operation Error Banner (separate from non-fatal data warnings) */}
+        {appError && (
+          <AppErrorBanner
+            error={appError}
+            onRetry={appError.retryable ? handleRetryAppError : undefined}
+            onDismiss={() => setAppError(null)}
+          />
+        )}
+
         {/* Step 1: Multi-file CSV/XLSX Uploads */}
         <section id="upload-section" aria-label="อัปโหลดไฟล์ CSV หรือ Excel">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -554,7 +929,7 @@ export default function App() {
         )}
 
         {/* Step 3 & 4: Summary KPIs & Reconciliation Table */}
-        {bothValid && reconcileResult && hasRequiredMapping && (
+        {bothValid && !hasBankFatalError && reconcileResult && hasRequiredMapping && (
           <>
             <SummaryMetrics
               summary={reconcileResult.summary}
@@ -589,6 +964,16 @@ export default function App() {
           PGR Order-to-Payout Reconciliation · ทำงานแบบ Local-First 100% (Web Worker + IndexedDB) ข้อมูลยอดขายของคุณไม่ออกจากอุปกรณ์
         </div>
       </footer>
+
+      <FileScanPreviewModal
+        pendingQueue={pendingImports}
+        isWorking={isPreviewWorking}
+        onSelectSheet={handleSelectPreviewSheet}
+        onChangeHeaderRow={(id, sheet, idx) => void handleChangePreviewHeaderRow(id, sheet, idx)}
+        onConfirm={(id, sheet, idx) => void handleConfirmPreviewImport(id, sheet, idx)}
+        onCancel={handleCancelPreviewImport}
+        onCancelAll={handleCancelAllPreviewImports}
+      />
     </div>
   );
 }

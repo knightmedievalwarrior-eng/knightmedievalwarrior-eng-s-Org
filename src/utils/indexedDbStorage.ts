@@ -13,9 +13,35 @@ const DB_VERSION = 1;
 const STORE_SESSIONS = 'sessions';
 const STORE_RECIPES = 'recipes';
 
-function openDb(): Promise<IDBDatabase | null> {
+export interface StorageResult<T> {
+  ok: boolean;
+  data?: T;
+  error?: string;
+  unavailable?: boolean;
+}
+
+interface OpenDbResult {
+  db: IDBDatabase | null;
+  error?: string;
+  unavailable?: boolean;
+}
+
+function formatIdbError(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object') {
+    const domErr = err as { name?: unknown; message?: unknown };
+    if (typeof domErr.name === 'string' && typeof domErr.message === 'string') {
+      return `${domErr.name}: ${domErr.message}`;
+    }
+    if (typeof domErr.message === 'string') {
+      return domErr.message;
+    }
+  }
+  return fallback;
+}
+
+function openDbWithStatus(): Promise<OpenDbResult> {
   if (typeof indexedDB === 'undefined') {
-    return Promise.resolve(null);
+    return Promise.resolve({ db: null, unavailable: true });
   }
   return new Promise((resolve) => {
     try {
@@ -29,21 +55,45 @@ function openDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_RECIPES, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
+      req.onsuccess = () => resolve({ db: req.result });
+      req.onerror = () =>
+        resolve({
+          db: null,
+          error: formatIdbError(req.error, 'ไม่สามารถเปิด IndexedDB ได้'),
+        });
+      req.onblocked = () =>
+        resolve({
+          db: null,
+          error: 'IndexedDB ถูกบล็อกโดยแท็บอื่นที่กำลังเปิดอยู่',
+        });
+    } catch (err) {
+      resolve({
+        db: null,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะเปิด IndexedDB'),
+      });
     }
   });
 }
 
-export async function saveSessionToIndexedDb(
+export async function saveSessionWithResult(
   session: Omit<PersistedSession, 'id' | 'updatedAt'>
-): Promise<boolean> {
-  const db = await openDb();
-  if (!db) return false;
+): Promise<StorageResult<void>> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, error, unavailable };
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<void>) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+      resolve(res);
+    };
+
     try {
       const tx = db.transaction(STORE_SESSIONS, 'readwrite');
       const store = tx.objectStore(STORE_SESSIONS);
@@ -53,91 +103,236 @@ export async function saveSessionToIndexedDb(
         updatedAt: Date.now(),
       };
       store.put(payload);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve(false);
-      };
-    } catch {
-      db.close();
-      resolve(false);
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onerror = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'บันทึก Session ลง IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(
+            tx.error,
+            'การบันทึก Session ลง IndexedDB ถูกยกเลิก (พื้นที่จัดเก็บอาจเต็ม)'
+          ),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะบันทึก Session'),
+      });
     }
   });
 }
 
-export async function loadSessionFromIndexedDb(): Promise<PersistedSession | null> {
-  const db = await openDb();
-  if (!db) return null;
+export async function saveSessionToIndexedDb(
+  session: Omit<PersistedSession, 'id' | 'updatedAt'>
+): Promise<boolean> {
+  const res = await saveSessionWithResult(session);
+  return res.ok;
+}
+
+export async function loadSessionWithResult(): Promise<
+  StorageResult<PersistedSession | null>
+> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, data: null, error, unavailable };
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<PersistedSession | null>) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
     try {
       const tx = db.transaction(STORE_SESSIONS, 'readonly');
       const store = tx.objectStore(STORE_SESSIONS);
       const req = store.get('current_session');
       req.onsuccess = () => {
-        db.close();
-        resolve((req.result as PersistedSession | undefined) ?? null);
+        const raw = req.result as PersistedSession | undefined;
+        if (raw && (typeof raw !== 'object' || !Array.isArray(raw.orderFiles))) {
+          finish({
+            ok: false,
+            data: null,
+            error: 'ข้อมูล Session ที่บันทึกไว้ใน IndexedDB เสียหายหรือไม่ตรงรูปแบบ',
+          });
+          return;
+        }
+        finish({ ok: true, data: raw ?? null });
       };
-      req.onerror = () => {
+      req.onerror = () =>
+        finish({
+          ok: false,
+          data: null,
+          error: formatIdbError(req.error, 'อ่าน Session จาก IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          data: null,
+          error: formatIdbError(tx.error, 'การอ่าน Session จาก IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        data: null,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะโหลด Session'),
+      });
+    }
+  });
+}
+
+export async function loadSessionFromIndexedDb(): Promise<PersistedSession | null> {
+  const res = await loadSessionWithResult();
+  return res.data ?? null;
+}
+
+export async function clearSessionWithResult(): Promise<StorageResult<void>> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, error, unavailable };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<void>) => {
+      if (settled) return;
+      settled = true;
+      try {
         db.close();
-        resolve(null);
-      };
-    } catch {
-      db.close();
-      resolve(null);
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
+    try {
+      const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+      tx.objectStore(STORE_SESSIONS).delete('current_session');
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onerror = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'ล้าง Session ใน IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'การล้าง Session ใน IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะล้าง Session'),
+      });
     }
   });
 }
 
 export async function clearSessionFromIndexedDb(): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_SESSIONS, 'readwrite');
-      tx.objectStore(STORE_SESSIONS).delete('current_session');
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
-  });
+  await clearSessionWithResult();
 }
 
-export async function listRecipesFromIndexedDb(): Promise<MappingRecipe[]> {
-  const db = await openDb();
-  if (!db) return [];
+export async function listRecipesWithResult(): Promise<
+  StorageResult<MappingRecipe[]>
+> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, data: [], error, unavailable };
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<MappingRecipe[]>) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
     try {
       const tx = db.transaction(STORE_RECIPES, 'readonly');
       const store = tx.objectStore(STORE_RECIPES);
       const req = store.getAll();
       req.onsuccess = () => {
-        db.close();
         const list = ((req.result as MappingRecipe[] | undefined) ?? []).sort(
           (a, b) => b.updatedAt - a.updatedAt
         );
-        resolve(list);
+        finish({ ok: true, data: list });
       };
-      req.onerror = () => {
+      req.onerror = () =>
+        finish({
+          ok: false,
+          data: [],
+          error: formatIdbError(req.error, 'อ่านรายการ Recipe จาก IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          data: [],
+          error: formatIdbError(tx.error, 'การอ่าน Recipe จาก IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        data: [],
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะโหลด Recipe'),
+      });
+    }
+  });
+}
+
+export async function listRecipesFromIndexedDb(): Promise<MappingRecipe[]> {
+  const res = await listRecipesWithResult();
+  return res.data ?? [];
+}
+
+export async function saveRecipeWithResult(
+  recipe: MappingRecipe
+): Promise<StorageResult<void>> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, error, unavailable };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<void>) => {
+      if (settled) return;
+      settled = true;
+      try {
         db.close();
-        resolve([]);
-      };
-    } catch {
-      db.close();
-      resolve([]);
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
+    try {
+      const tx = db.transaction(STORE_RECIPES, 'readwrite');
+      tx.objectStore(STORE_RECIPES).put(recipe);
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onerror = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'บันทึก Recipe ลง IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'การบันทึก Recipe ลง IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะบันทึก Recipe'),
+      });
     }
   });
 }
@@ -145,49 +340,54 @@ export async function listRecipesFromIndexedDb(): Promise<MappingRecipe[]> {
 export async function saveRecipeToIndexedDb(
   recipe: MappingRecipe
 ): Promise<boolean> {
-  const db = await openDb();
-  if (!db) return false;
+  const res = await saveRecipeWithResult(recipe);
+  return res.ok;
+}
+
+export async function deleteRecipeWithResult(
+  id: string
+): Promise<StorageResult<void>> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, error, unavailable };
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<void>) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
     try {
       const tx = db.transaction(STORE_RECIPES, 'readwrite');
-      tx.objectStore(STORE_RECIPES).put(recipe);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve(false);
-      };
-    } catch {
-      db.close();
-      resolve(false);
+      tx.objectStore(STORE_RECIPES).delete(id);
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onerror = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'ลบ Recipe จาก IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'การลบ Recipe จาก IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะลบ Recipe'),
+      });
     }
   });
 }
 
 export async function deleteRecipeFromIndexedDb(id: string): Promise<void> {
-  const db = await openDb();
-  if (!db) return;
-
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_RECIPES, 'readwrite');
-      tx.objectStore(STORE_RECIPES).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
-  });
+  await deleteRecipeWithResult(id);
 }
 
 /**

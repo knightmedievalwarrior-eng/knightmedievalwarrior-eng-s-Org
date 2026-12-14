@@ -43,6 +43,41 @@ export type BreakdownFieldKey =
   | 'taxSatang'
   | 'bankPayoutSatang';
 
+export type DeductionType =
+  | 'seller_discount'
+  | 'platform_discount'
+  | 'voucher_subsidy'
+  | 'shipping_charged'
+  | 'shipping_subsidy'
+  | 'campaign_fee'
+  | 'commission_fee'
+  | 'payment_fee'
+  | 'transaction_fee'
+  | 'platform_fee'
+  | 'ads'
+  | 'refund'
+  | 'return'
+  | 'adjustment'
+  | 'tax'
+  | 'bank_payout';
+
+export type SignRule = 'raw' | 'normalized';
+
+export interface ObservedDeduction {
+  type: DeductionType;
+  breakdownField: BreakdownFieldKey;
+  rawLabel: string;
+  sourceFile?: string;
+  sheetName?: string;
+  rowNumber: number;
+  columnName: string;
+  rawValue: string;
+  rawSatang: number;
+  normalizedSatang: number;
+  signRule: SignRule;
+  evidenceTier: EvidenceTier;
+}
+
 export interface FinancialBreakdown {
   sellerDiscountSatang: number;
   platformDiscountSatang: number;
@@ -98,6 +133,7 @@ export interface RowWarning {
 export interface CsvRow {
   rowNumber: number;
   sourceFile?: string;
+  sheetName?: string;
   originalRowNumber?: number;
   data: Record<string, string>;
 }
@@ -128,16 +164,54 @@ export interface SchemaMergeReport {
   uniqueColumnsByFile: Record<string, string[]>;
 }
 
+export type CsvEncodingLabel = 'utf-8' | 'utf-8-bom' | 'windows-874';
+
+export interface SheetCandidate {
+  sheetName: string;
+  nonEmptyRows: number;
+  columnCount: number;
+  headerRowIndex: number;
+  headers: string[];
+  sampleRows: string[][];
+  keyCandidate?: string;
+  amountCandidate?: string;
+  amountParseRate?: number;
+  warnings: string[];
+}
+
+export interface SpreadsheetScanResult {
+  fileName: string;
+  fileSize: number;
+  side: 'order' | 'payout' | 'bank';
+  format: 'csv' | 'xlsx';
+  delimiter: string;
+  encoding?: CsvEncodingLabel;
+  candidates: SheetCandidate[];
+  recommendedSheetName?: string;
+  fatalError?: string;
+}
+
+export interface PendingFileImport {
+  id: string;
+  side: 'order' | 'payout' | 'bank';
+  buffer: ArrayBuffer;
+  scanResult: SpreadsheetScanResult;
+  selectedSheetName: string;
+  headerRowIndex: number;
+}
+
 export interface ParsedCsv {
   fileName: string;
   fileSize: number;
   delimiter: string;
+  encoding?: CsvEncodingLabel;
   headers: string[];
   rows: CsvRow[];
   parseWarnings: RowWarning[];
   fatalError?: string;
   format?: 'csv' | 'xlsx';
   sheetName?: string;
+  headerRowIndex?: number;
   sourceFiles?: SourceFileMeta[];
   mergeReport?: SchemaMergeReport;
 }
@@ -168,6 +242,11 @@ export interface MappingRecipe {
     orderHeaders: string[];
     payoutHeaders: string[];
     bankHeaders: string[];
+  };
+  confirmedSheets?: {
+    order?: string;
+    payout?: string;
+    bank?: string;
   };
   createdAt: number;
   updatedAt: number;
@@ -217,6 +296,7 @@ export interface NormalizedRow {
   statusOrNote?: string;
   settlementId?: string;
   breakdown: FinancialBreakdown;
+  observedDeductions: ObservedDeduction[];
   isValid: boolean;
   invalidReason?: InvalidReason;
   validationMessage?: string;
@@ -261,6 +341,7 @@ export interface ReconciledRecord {
   payoutDates: string[];
   payoutLegs: PayoutLeg[];
   breakdown: FinancialBreakdown;
+  observedDeductions: ObservedDeduction[];
   multiSkuDeduped?: boolean;
   hasPartialRefund?: boolean;
   isCrossPeriod?: boolean;
@@ -276,6 +357,8 @@ export type BankMatchStatus =
   | 'not_provided'
   | 'matched_exact_ref'
   | 'matched_amount_date'
+  | 'ambiguous_amount_date'
+  | 'partial_credit'
   | 'bank_mismatch'
   | 'missing_in_bank';
 
@@ -293,6 +376,8 @@ export interface SettlementGroup {
   settlementKey: string;
   settlementId: string;
   payoutDate: string;
+  bankPostingDate?: string;
+  bankPostingDates: string[];
   orderKeys: string[];
   orderCount: number;
   payoutRowCount: number;
@@ -305,9 +390,11 @@ export interface SettlementGroup {
   bankDiffSatang: number;
   bankMatchStatus: BankMatchStatus;
   matchedBankLines: BankLineRecord[];
+  candidateBankLines?: BankLineRecord[];
   hasCrossPeriodOrders: boolean;
   hasPartialRefunds: boolean;
   breakdown: FinancialBreakdown;
+  observedDeductions: ObservedDeduction[];
 }
 
 export interface ReconcileSummary {
@@ -344,10 +431,12 @@ export interface ReconcileSummary {
   unknownExceptionCount: number;
   /** P1 13-field breakdown totals across valid records */
   breakdownTotals: FinancialBreakdown;
-  /** P1 Settlement & Bank reconciliation summary */
+  /** P1/Step 5 Settlement & Bank reconciliation summary */
   hasBankStatement: boolean;
   totalSettlements: number;
   bankMatchedCount: number;
+  bankPartialCreditCount: number;
+  bankAmbiguousCount: number;
   bankMismatchCount: number;
   bankMissingCount: number;
   totalBankMatchedSatang: number;
@@ -364,3 +453,15 @@ export interface ReconcileResult {
   summary: ReconcileSummary;
   warnings: RowWarning[];
 }
+
+export type AppErrorStage = 'parse' | 'reconcile' | 'restore' | 'persist';
+
+export interface AppError {
+  stage: AppErrorStage;
+  message: string;
+  retryable: boolean;
+  requestId?: number;
+  relatedTarget?: string;
+  technicalDetail?: string;
+}
+

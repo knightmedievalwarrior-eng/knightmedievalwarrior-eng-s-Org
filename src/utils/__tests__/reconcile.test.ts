@@ -344,7 +344,7 @@ describe('P1 Unit Tests: 13 Breakdown Fields, Multi-Settlement, Bank Statement &
     expect(stlCsv).toContain('1800.00');
   });
 
-  it('matches Bank Statement lines via amount+date fallback without double-matching a single bank line', () => {
+  it('flags ambiguous amount+date bank fallback instead of guessing when two settlements compete for one bank line', () => {
     const orderCsv = parseCsvText(
       `Order ID,Total Amount\nO1,400.00\nO2,400.00`,
       'orders.csv',
@@ -357,7 +357,7 @@ describe('P1 Unit Tests: 13 Breakdown Fields, Multi-Settlement, Bank Statement &
       120,
       'payout'
     );
-    // Only ONE 400.00 bank line without Settlement ID in description
+    // Only ONE 400.00 bank line without Settlement ID in description within ±3 days of both settlements
     const bankCsv = parseCsvText(
       `Date,Description,Amount\n2026-12-06,2C2P BATCH PAYOUT,400.00`,
       'bank.csv',
@@ -367,9 +367,10 @@ describe('P1 Unit Tests: 13 Breakdown Fields, Multi-Settlement, Bank Statement &
     const mapping = autoDetectMapping(orderCsv, payoutCsv, bankCsv);
     const result = reconcileData(orderCsv, payoutCsv, mapping, 0, bankCsv);
 
-    expect(result.summary.bankMatchedCount).toBe(1);
-    expect(result.summary.bankMissingCount).toBe(1);
-    expect(result.summary.totalBankMatchedSatang).toBe(40000);
+    expect(result.summary.bankMatchedCount).toBe(0);
+    expect(result.summary.bankAmbiguousCount).toBe(2);
+    expect(result.summary.totalBankMatchedSatang).toBe(0);
+    expect(result.summary.unmatchedBankLineCount).toBe(1);
   });
 
   it('strictly classifies mismatch as unknown with nextFileToOpen when no breakdown evidence exists', () => {
@@ -708,7 +709,9 @@ describe('P2 Unit & Scale Tests: Multi-File XLSX/CSV Merge, Recipes, Drift, Expo
     const bankDiscrepanciesCount = result.summary.hasBankStatement
       ? result.settlements.filter(
           (s) =>
+            s.bankMatchStatus === 'partial_credit' ||
             s.bankMatchStatus === 'bank_mismatch' ||
+            s.bankMatchStatus === 'ambiguous_amount_date' ||
             (s.bankMatchStatus === 'missing_in_bank' && s.netSettlementSatang > 0)
         ).length
       : 0;

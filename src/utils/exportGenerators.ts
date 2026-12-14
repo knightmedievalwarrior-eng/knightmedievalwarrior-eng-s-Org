@@ -221,35 +221,51 @@ export function generateClaimPacketCsv(result: ReconcileResult): string {
     claimIndex += 1;
   }
 
-  // Settlement-to-Bank claimable discrepancies (when Bank Statement uploaded)
+  // Settlement-to-Bank claimable/actionable discrepancies (when Bank Statement uploaded)
   if (result.summary.hasBankStatement) {
     const bankDiscrepancies = result.settlements.filter(
       (s) =>
+        s.bankMatchStatus === 'partial_credit' ||
         s.bankMatchStatus === 'bank_mismatch' ||
+        s.bankMatchStatus === 'ambiguous_amount_date' ||
         (s.bankMatchStatus === 'missing_in_bank' && s.netSettlementSatang > 0)
     );
 
     for (const s of bankDiscrepancies) {
       const shortfallSatang =
-        s.bankMatchStatus === 'missing_in_bank'
+        s.bankMatchStatus === 'missing_in_bank' ||
+        s.bankMatchStatus === 'ambiguous_amount_date'
           ? s.netSettlementSatang
           : Math.max(0, s.netSettlementSatang - s.bankMatchedSatang);
 
+      const claimType =
+        s.bankMatchStatus === 'partial_credit'
+          ? 'BANK_PARTIAL_CREDIT'
+          : s.bankMatchStatus === 'ambiguous_amount_date'
+            ? 'BANK_AMBIGUOUS_MATCH'
+            : s.bankMatchStatus === 'bank_mismatch'
+              ? 'BANK_SETTLEMENT_MISMATCH'
+              : 'MISSING_BANK_DEPOSIT';
+
+      const dateDisplay = s.bankPostingDate
+        ? `Payout: ${s.payoutDate || '-'} | Bank: ${s.bankPostingDate}`
+        : s.payoutDate || '-';
+
       const row = [
         `CLM-${String(claimIndex).padStart(4, '0')}`,
-        s.bankMatchStatus === 'bank_mismatch'
-          ? 'BANK_SETTLEMENT_MISMATCH'
-          : 'MISSING_BANK_DEPOSIT',
+        claimType,
         s.settlementId,
         'missing',
         '-',
-        s.payoutDate || '-',
+        dateDisplay,
         (s.netSettlementSatang / 100).toFixed(2),
         (s.bankMatchedSatang / 100).toFixed(2),
         (shortfallSatang / 100).toFixed(2),
         s.bankMatchStatus,
         `รวม ${s.orderCount} ออเดอร์ (${s.orderKeys.slice(0, 5).join(', ')}${s.orderCount > 5 ? '...' : ''})`,
-        `ชุดโอน ${s.settlementId} ยอดตาม Payout ${formatBaht(s.netSettlementSatang)} แต่เข้า Bank ${formatBaht(s.bankMatchedSatang)}`,
+        s.bankMatchStatus === 'ambiguous_amount_date'
+          ? `ชุดโอน ${s.settlementId} พบรายการ Bank เข้าข่าย ${s.candidateBankLines?.length ?? 0} รายการ (ห้ามจับคู่อัตโนมัติ) ต้องระบุ Settlement ID ยืนยัน`
+          : `ชุดโอน ${s.settlementId} ยอดตาม Payout ${formatBaht(s.netSettlementSatang)} แต่เข้า Bank ${formatBaht(s.bankMatchedSatang)}`,
         `แนบ Bank Statement วันที่ ${s.payoutDate || '-'} (±3 วัน) และใบสรุป Settlement ${s.settlementId}`,
         'Payout CSV vs Bank Statement CSV',
       ];

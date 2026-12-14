@@ -174,7 +174,15 @@ export const SummaryMetrics: React.FC<SummaryMetricsProps> = ({
           <span>
             ชุดโอน {summary.totalSettlements} Settlement
             {summary.hasBankStatement
-              ? ` · จับคู่ Bank ตรง ${summary.bankMatchedCount}/${summary.totalSettlements}`
+              ? ` · จับคู่ Bank ตรง ${summary.bankMatchedCount}/${summary.totalSettlements}${
+                  summary.bankPartialCreditCount > 0
+                    ? ` · เข้าบางส่วน ${summary.bankPartialCreditCount}`
+                    : ''
+                }${
+                  summary.bankAmbiguousCount > 0
+                    ? ` · กำกวม ${summary.bankAmbiguousCount}`
+                    : ''
+                }`
               : ' (ดูตาราง Settlement & Bank)'}
           </span>
         </button>

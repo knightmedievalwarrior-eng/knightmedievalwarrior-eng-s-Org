@@ -98,7 +98,15 @@ const BANK_STATUS_META: Record<
 > = {
   not_provided: { label: 'ยังไม่อัปโหลด Bank Statement', color: 'text-slate-500' },
   matched_exact_ref: { label: 'ตรงกัน (จับคู่ Settlement ID)', color: 'text-emerald-700' },
-  matched_amount_date: { label: 'ตรงกัน (ยอด+วันที่ ±3 วัน)', color: 'text-emerald-700' },
+  matched_amount_date: { label: 'ตรงกัน (Heuristic ยอด+วันที่ ±3 วัน)', color: 'text-emerald-700' },
+  ambiguous_amount_date: {
+    label: 'กำกวม (พบยอดตรงกันหลายรายการ — ไม่จับคู่อัตโนมัติ)',
+    color: 'text-amber-800',
+  },
+  partial_credit: {
+    label: 'เงินเข้าบัญชีบางส่วน (น้อยกว่ายอด Settlement)',
+    color: 'text-red-700',
+  },
   bank_mismatch: { label: 'ยอดเข้า Bank ไม่ตรง Settlement', color: 'text-red-700' },
   missing_in_bank: { label: 'ยังไม่พบใน Bank Statement', color: 'text-amber-700' },
 };
@@ -1016,7 +1024,7 @@ const SettlementsBankView: React.FC<{
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
-                <th className="py-3 pr-3 pl-5">Settlement ID &amp; วันที่โอน</th>
+                <th className="py-3 pr-3 pl-5">Settlement ID &amp; วันที่โอน / เข้าบัญชี</th>
                 <th className="px-3 py-3">ออเดอร์ในชุดโอน</th>
                 <th className="px-3 py-3 text-right">ยอด Payout CSV</th>
                 <th className="px-3 py-3 text-right">ยอดเข้า Bank จริง</th>
@@ -1034,8 +1042,13 @@ const SettlementsBankView: React.FC<{
                         {s.settlementId}
                       </div>
                       <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                        วันที่โอน: {s.payoutDate || '-'}
+                        วันโอน (Payout): {s.payoutDate || '-'}
                       </div>
+                      {hasBankStatement && (
+                        <div className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                          วันเงินเข้า (Bank Posting): {s.bankPostingDate || '-'}
+                        </div>
+                      )}
                     </td>
 
                     <td className="px-3 py-3 align-top">
@@ -1061,7 +1074,9 @@ const SettlementsBankView: React.FC<{
                           ? 'text-slate-400'
                           : s.bankDiffSatang === 0
                             ? 'text-emerald-700'
-                            : 'text-red-700'
+                            : s.bankMatchStatus === 'ambiguous_amount_date'
+                              ? 'text-amber-700'
+                              : 'text-red-700'
                       }`}
                     >
                       {hasBankStatement ? formatBaht(s.bankDiffSatang, true) : '-'}
@@ -1074,10 +1089,20 @@ const SettlementsBankView: React.FC<{
                       {s.matchedBankLines.length > 0 && (
                         <div className="mt-0.5 text-[11px] text-slate-500">
                           {s.matchedBankLines
-                            .map((b) => `Bank #${b.rowNumber} (${b.date}): ${b.reference}`)
+                            .map((b) => `Bank #${b.rowNumber} (โพสต์ ${b.date || '-'}): ${b.reference}`)
                             .join(' · ')}
                         </div>
                       )}
+                      {s.bankMatchStatus === 'ambiguous_amount_date' &&
+                        s.candidateBankLines &&
+                        s.candidateBankLines.length > 0 && (
+                          <div className="mt-0.5 text-[11px] text-amber-800">
+                            พบผู้สมัครที่ยอดตรงกัน {s.candidateBankLines.length} รายการ:{' '}
+                            {s.candidateBankLines
+                              .map((b) => `Bank #${b.rowNumber} (${b.date || '-'}): ${b.reference}`)
+                              .join(' · ')}
+                          </div>
+                        )}
                     </td>
                   </tr>
                 );
