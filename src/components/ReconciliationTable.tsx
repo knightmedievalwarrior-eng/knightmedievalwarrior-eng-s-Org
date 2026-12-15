@@ -11,6 +11,7 @@ import {
   Download,
   FileWarning,
   Filter,
+  FolderArchive,
   HelpCircle,
   Landmark,
   Search,
@@ -19,6 +20,7 @@ import {
 import type {
   BankLineRecord,
   BreakdownFieldKey,
+  EvidenceItem,
   EvidenceTier,
   ReconciledRecord,
   ReconcileResult,
@@ -33,6 +35,8 @@ import {
   generateSettlementCsv,
 } from '../utils/csvParser';
 import {
+  createClaimEvidenceZipBlob,
+  generateClaimEvidenceBundle,
   generateClaimPacketCsv,
   generateCleanedExportCsv,
   generateErrorReportCsv,
@@ -111,8 +115,7 @@ const BANK_STATUS_META: Record<
   missing_in_bank: { label: 'ยังไม่พบใน Bank Statement', color: 'text-amber-700' },
 };
 
-function triggerCsvDownload(csvContent: string, filename: string) {
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -121,6 +124,10 @@ function triggerCsvDownload(csvContent: string, filename: string) {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+function triggerCsvDownload(csvContent: string, filename: string) {
+  triggerBlobDownload(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }), filename);
 }
 
 export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
@@ -146,6 +153,14 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
         if (!r.hasPartialRefund) return false;
       } else if (statusFilter === 'cross_period') {
         if (!r.isCrossPeriod) return false;
+      } else if (statusFilter === 'shipping_gap') {
+        if (
+          r.exception.code !== 'shipping_gap' &&
+          r.breakdown.shippingChargedSatang === 0 &&
+          r.breakdown.shippingSubsidySatang === 0
+        ) {
+          return false;
+        }
       } else if (statusFilter === 'unknown_reason') {
         if (r.exception.code !== 'unknown') return false;
       } else if (
@@ -266,6 +281,21 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     triggerCsvDownload(generateClaimPacketCsv(result), `claim-packet_${dateStamp}.csv`);
   };
 
+  const handleExportClaimBundleZip = () => {
+    const bundle = generateClaimEvidenceBundle(result);
+    const zipBlob = createClaimEvidenceZipBlob(bundle);
+    triggerBlobDownload(zipBlob, `claim-evidence-bundle_${dateStamp}.zip`);
+  };
+
+  const handleExportSingleRecordBundleZip = (rec: ReconciledRecord) => {
+    const bundle = generateClaimEvidenceBundle(result, {
+      filterRecordKeys: [rec.key],
+    });
+    const zipBlob = createClaimEvidenceZipBlob(bundle);
+    const safeKey = rec.displayKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'record';
+    triggerBlobDownload(zipBlob, `claim-evidence_${safeKey}_${dateStamp}.zip`);
+  };
+
   const handleExportSettlements = () => {
     triggerCsvDownload(
       generateSettlementCsv(settlements),
@@ -273,16 +303,44 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
     );
   };
 
+  const shippingGapCount = useMemo(
+    () =>
+      records.filter(
+        (r) =>
+          r.exception.code === 'shipping_gap' ||
+          r.breakdown.shippingChargedSatang !== 0 ||
+          r.breakdown.shippingSubsidySatang !== 0
+      ).length,
+    [records]
+  );
+
+  const claimBundleCount = useMemo(() => {
+    const orderClaims = result.validRecords.filter(
+      (r) => r.status === 'missing_payout' || (r.status === 'mismatch' && r.diffSatang < 0)
+    ).length;
+    const bankClaims = result.summary.hasBankStatement
+      ? result.settlements.filter(
+          (s) =>
+            s.bankMatchStatus === 'partial_credit' ||
+            s.bankMatchStatus === 'bank_mismatch' ||
+            s.bankMatchStatus === 'ambiguous_amount_date' ||
+            (s.bankMatchStatus === 'missing_in_bank' && s.netSettlementSatang > 0)
+        ).length
+      : 0;
+    return orderClaims + bankClaims;
+  }, [result]);
+
   const filterButtons: Array<{ id: StatusFilter; label: string; count: number }> = [
     { id: 'all', label: 'ทั้งหมด', count: summary.totalExportRecords },
     { id: 'mismatch', label: 'ยอดไม่ตรง', count: summary.mismatchCount },
-    { id: 'missing_payout', label: 'Estimated (รอโอน)', count: summary.missingPayoutCount },
+    { id: 'missing_payout', label: 'Unpaid (รอโอน)', count: summary.missingPayoutCount },
     { id: 'missing_order', label: 'Missing (ไม่พบออเดอร์)', count: summary.missingOrderCount },
+    { id: 'shipping_gap', label: 'ค่าส่ง/Overcharge', count: shippingGapCount },
     { id: 'partial_refund', label: 'Partial Refund', count: summary.partialRefundCount },
     { id: 'cross_period', label: 'Cross-Period', count: summary.crossPeriodCount },
     { id: 'unknown_reason', label: 'Unknown', count: summary.unknownExceptionCount },
     { id: 'invalid_row', label: 'Invalid', count: summary.invalidRowCount },
-    { id: 'matched', label: 'Proven (ตรงกัน)', count: summary.matchedCount },
+    { id: 'matched', label: 'Paid (ตรงกัน)', count: summary.matchedCount },
   ];
 
   const isIssuesActive = statusFilter === 'issues';
@@ -403,10 +461,21 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
           <button
             type="button"
             onClick={handleExportClaimPacket}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100 whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5 text-red-700" aria-hidden="true" />
-            <span>Claim Packet (ไฟล์ยื่นเคลมแพลตฟอร์ม)</span>
+            <span>claim-packet.csv</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportClaimBundleZip}
+            disabled={claimBundleCount === 0}
+            title="ดาวน์โหลดชุดหลักฐาน 6 ไฟล์ (.zip): claim-index, order-evidence, payout-evidence, bank-evidence, calculation และ readme เฉพาะรายการที่ต้องเคลม"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+          >
+            <FolderArchive className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Claim Evidence Bundle ZIP ({claimBundleCount.toLocaleString('th-TH')} เคส)</span>
           </button>
         </div>
 
@@ -662,7 +731,10 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
                       {isExpanded && (
                         <tr className="bg-slate-50/70">
                           <td colSpan={6} className="px-5 py-4">
-                            <TraceDetailPanel record={rec} />
+                            <TraceDetailPanel
+                              record={rec}
+                              onExportBundle={() => handleExportSingleRecordBundleZip(rec)}
+                            />
                           </td>
                         </tr>
                       )}
@@ -778,7 +850,10 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
 
                   {isExpanded && (
                     <div className="mt-3 border-t border-slate-200 pt-3">
-                      <TraceDetailPanel record={rec} />
+                      <TraceDetailPanel
+                        record={rec}
+                        onExportBundle={() => handleExportSingleRecordBundleZip(rec)}
+                      />
                     </div>
                   )}
                 </div>
@@ -823,7 +898,20 @@ export const ReconciliationTable: React.FC<ReconciliationTableProps> = ({
   );
 };
 
-const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) => {
+const LINEAGE_ROLE_META: Record<
+  'expected' | 'deduction' | 'payout' | 'bank',
+  { label: string; badgeClass: string }
+> = {
+  expected: { label: 'Expected (Order)', badgeClass: 'bg-blue-50 text-blue-800 border-blue-200' },
+  deduction: { label: 'Deduction / Adj', badgeClass: 'bg-amber-50 text-amber-800 border-amber-200' },
+  payout: { label: 'Payout (โอนจริง)', badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  bank: { label: 'Bank Statement', badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+};
+
+const TraceDetailPanel: React.FC<{
+  record: ReconciledRecord;
+  onExportBundle: () => void;
+}> = ({ record, onExportBundle }) => {
   const observedBreakdownItems = (Object.keys(BREAKDOWN_LABELS) as BreakdownFieldKey[])
     .filter(
       (k) =>
@@ -835,6 +923,34 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
       satang: record.breakdown[k],
     }));
 
+  const expectedItems = record.evidenceItems.filter(
+    (e) => e.side === 'order' && e.field === 'expectedAmount'
+  );
+  const deductionItems = record.evidenceItems.filter((e) =>
+    e.field.startsWith('deduction:')
+  );
+  const payoutItems = record.evidenceItems.filter(
+    (e) => e.side === 'payout' && e.field === 'payoutAmount'
+  );
+  const bankItems = record.evidenceItems.filter((e) => e.side === 'bank');
+
+  const lineageRows: Array<{
+    role: 'expected' | 'deduction' | 'payout' | 'bank';
+    item: EvidenceItem;
+  }> = [
+    ...expectedItems.map((item) => ({ role: 'expected' as const, item })),
+    ...deductionItems.map((item) => ({ role: 'deduction' as const, item })),
+    ...payoutItems.map((item) => ({ role: 'payout' as const, item })),
+    ...bankItems
+      .filter((e) => e.field.startsWith('bank') && e.field.endsWith('Amount'))
+      .map((item) => ({ role: 'bank' as const, item })),
+  ];
+
+  const explainedSatang =
+    record.status === 'mismatch'
+      ? record.diffSatang - record.exception.unexplainedSatang
+      : 0;
+
   return (
     <div className="space-y-3 text-xs">
       <div className="rounded-lg border border-slate-200 bg-white p-3">
@@ -842,9 +958,22 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
           <div className="font-semibold text-slate-900">
             เหตุผลตามหลักฐาน: {record.exception.label}
           </div>
-          <span className="font-mono-tabular text-[11px] text-slate-500">
-            code: {record.exception.code}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono-tabular text-[11px] text-slate-500">
+              code: {record.exception.code}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onExportBundle();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100"
+            >
+              <FolderArchive className="h-3.5 w-3.5 text-red-700" aria-hidden="true" />
+              <span>ส่งออก Evidence Bundle (.zip) เฉพาะรายการนี้</span>
+            </button>
+          </div>
         </div>
         <p className="mt-1 text-slate-700">{record.exception.evidenceSummary}</p>
         {record.exception.nextFileToOpen !== '-' && (
@@ -853,6 +982,116 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
             <span>{record.exception.nextFileToOpen}</span>
           </div>
         )}
+      </div>
+
+      {/* Step 8: Cell-Level Evidence Lineage Table (Expected -> Deduction -> Payout -> Residual -> Bank) */}
+      <div className="rounded-lg border border-slate-200 bg-white p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="font-semibold text-slate-900">
+            สายหลักฐานระดับ Cell (ย้อนกลับได้ถึง ไฟล์ · ชีต · แถวต้นทาง · คอลัมน์)
+          </h4>
+          {record.status !== 'invalid_row' && (
+            <span className="font-mono-tabular text-[11px] text-slate-600">
+              Expected {formatBaht(record.expectedSatang)} · Payout{' '}
+              {formatBaht(record.actualSatang)} · ส่วนต่าง{' '}
+              {formatBaht(record.diffSatang, true)} · อธิบายแล้ว{' '}
+              {formatBaht(explainedSatang, true)} · คงเหลือ Residual{' '}
+              <strong
+                className={
+                  record.exception.unexplainedSatang === 0
+                    ? 'text-emerald-700'
+                    : 'text-red-700'
+                }
+              >
+                {formatBaht(record.exception.unexplainedSatang, true)}
+              </strong>
+            </span>
+          )}
+        </div>
+
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500">
+                <th className="py-1.5 pr-3">บทบาท</th>
+                <th className="py-1.5 pr-3">ไฟล์ต้นทาง</th>
+                <th className="py-1.5 pr-3">ชีต</th>
+                <th className="py-1.5 pr-3">แถว</th>
+                <th className="py-1.5 pr-3">คอลัมน์</th>
+                <th className="py-1.5 pr-3">ค่าดิบ</th>
+                <th className="py-1.5 pr-3 text-right">ค่าหลัง Normalize</th>
+                <th className="py-1.5">กฎที่ใช้</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {lineageRows.map(({ role, item }, idx) => {
+                const roleMeta = LINEAGE_ROLE_META[role];
+                return (
+                  <tr key={`${role}-${item.fileName}-${item.originalRowNumber}-${item.columnName}-${idx}`}>
+                    <td className="py-1.5 pr-3 whitespace-nowrap">
+                      <span
+                        className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${roleMeta.badgeClass}`}
+                      >
+                        {roleMeta.label}
+                      </span>
+                    </td>
+                    <td className="font-mono-tabular py-1.5 pr-3 text-slate-800">
+                      {item.fileName}
+                    </td>
+                    <td className="font-mono-tabular py-1.5 pr-3 text-slate-600">
+                      {item.sheetName || '-'}
+                    </td>
+                    <td className="font-mono-tabular py-1.5 pr-3 font-medium text-slate-800">
+                      #{item.originalRowNumber}
+                    </td>
+                    <td className="py-1.5 pr-3 font-medium text-slate-900">
+                      {item.columnName}
+                    </td>
+                    <td className="font-mono-tabular py-1.5 pr-3 text-slate-700">
+                      {item.rawValue || '-'}
+                    </td>
+                    <td className="font-mono-tabular py-1.5 pr-3 text-right font-semibold text-slate-900">
+                      {item.normalizedValue || '-'}
+                    </td>
+                    <td className="font-mono-tabular py-1.5 text-[11px] text-slate-500">
+                      {item.rule}
+                    </td>
+                  </tr>
+                );
+              })}
+
+              {record.status !== 'invalid_row' && (
+                <tr className="bg-slate-50/80">
+                  <td className="py-1.5 pr-3 whitespace-nowrap">
+                    <span className="inline-block rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                      Residual (คงเหลือ)
+                    </span>
+                  </td>
+                  <td colSpan={4} className="py-1.5 pr-3 text-slate-600">
+                    {record.exception.unexplainedSatang === 0
+                      ? 'ส่วนต่างถูกอธิบายครบด้วยหลักฐานจากเซลล์ต้นทางแล้ว'
+                      : `ยังไม่พบหลักฐานในคอลัมน์/ไฟล์ปัจจุบัน (${record.exception.nextFileToOpen})`}
+                  </td>
+                  <td className="font-mono-tabular py-1.5 pr-3 text-slate-500">
+                    Diff − Explained
+                  </td>
+                  <td
+                    className={`font-mono-tabular py-1.5 pr-3 text-right font-bold ${
+                      record.exception.unexplainedSatang === 0
+                        ? 'text-emerald-700'
+                        : 'text-red-700'
+                    }`}
+                  >
+                    {formatBaht(record.exception.unexplainedSatang, true)}
+                  </td>
+                  <td className="font-mono-tabular py-1.5 text-[11px] text-slate-500">
+                    {record.exception.code}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {record.payoutLegs.length > 0 && (
@@ -864,7 +1103,7 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-100 text-slate-500">
-                  <th className="py-1 pr-3">แถว Payout</th>
+                  <th className="py-1 pr-3">ไฟล์ / ชีต / แถวต้นทาง</th>
                   <th className="py-1 pr-3">Settlement ID</th>
                   <th className="py-1 pr-3">วันที่โอน</th>
                   <th className="py-1 pr-3 text-right">จำนวนเงิน</th>
@@ -872,9 +1111,13 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {record.payoutLegs.map((leg) => (
-                  <tr key={leg.rowNumber}>
-                    <td className="font-mono-tabular py-1.5 pr-3">#{leg.rowNumber}</td>
+                {record.payoutLegs.map((leg, idx) => (
+                  <tr key={`${leg.rowNumber}-${idx}`}>
+                    <td className="font-mono-tabular py-1.5 pr-3">
+                      {leg.sourceFile || 'Payout'}
+                      {leg.sheetName ? ` [${leg.sheetName}]` : ''} #
+                      {leg.originalRowNumber ?? leg.rowNumber}
+                    </td>
                     <td className="font-mono-tabular py-1.5 pr-3">{leg.settlementId || '-'}</td>
                     <td className="font-mono-tabular py-1.5 pr-3">{leg.payoutDate || '-'}</td>
                     <td
@@ -941,7 +1184,7 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
                 >
                   <div className="font-mono-tabular mb-1.5 font-semibold text-slate-700">
                     {row.sourceFile
-                      ? `${row.sourceFile} · แถวที่ ${row.originalRowNumber ?? row.rowNumber}`
+                      ? `${row.sourceFile}${row.sheetName ? ` [ชีต ${row.sheetName}]` : ''} · แถวที่ ${row.originalRowNumber ?? row.rowNumber}`
                       : `แถวที่ ${row.rowNumber}`}
                   </div>
                   <dl className="grid grid-cols-2 gap-x-3 gap-y-1">
@@ -977,7 +1220,7 @@ const TraceDetailPanel: React.FC<{ record: ReconciledRecord }> = ({ record }) =>
                 >
                   <div className="font-mono-tabular mb-1.5 font-semibold text-slate-700">
                     {row.sourceFile
-                      ? `${row.sourceFile} · แถวที่ ${row.originalRowNumber ?? row.rowNumber}`
+                      ? `${row.sourceFile}${row.sheetName ? ` [ชีต ${row.sheetName}]` : ''} · แถวที่ ${row.originalRowNumber ?? row.rowNumber}`
                       : `แถวที่ ${row.rowNumber}`}
                   </div>
                   <dl className="grid grid-cols-2 gap-x-3 gap-y-1">
@@ -1089,7 +1332,10 @@ const SettlementsBankView: React.FC<{
                       {s.matchedBankLines.length > 0 && (
                         <div className="mt-0.5 text-[11px] text-slate-500">
                           {s.matchedBankLines
-                            .map((b) => `Bank #${b.rowNumber} (โพสต์ ${b.date || '-'}): ${b.reference}`)
+                            .map(
+                              (b) =>
+                                `${b.sourceFile || 'Bank'}${b.sheetName ? ` [${b.sheetName}]` : ''} #${b.originalRowNumber ?? b.rowNumber} (โพสต์ ${b.date || '-'}): ${b.reference}`
+                            )
                             .join(' · ')}
                         </div>
                       )}
@@ -1099,7 +1345,10 @@ const SettlementsBankView: React.FC<{
                           <div className="mt-0.5 text-[11px] text-amber-800">
                             พบผู้สมัครที่ยอดตรงกัน {s.candidateBankLines.length} รายการ:{' '}
                             {s.candidateBankLines
-                              .map((b) => `Bank #${b.rowNumber} (${b.date || '-'}): ${b.reference}`)
+                              .map(
+                                (b) =>
+                                  `${b.sourceFile || 'Bank'}${b.sheetName ? ` [${b.sheetName}]` : ''} #${b.originalRowNumber ?? b.rowNumber} (${b.date || '-'}): ${b.reference}`
+                              )
                               .join(' · ')}
                           </div>
                         )}
@@ -1121,7 +1370,7 @@ const SettlementsBankView: React.FC<{
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-amber-200 text-amber-800">
-                  <th className="py-1.5 pr-3">แถว Bank</th>
+                  <th className="py-1.5 pr-3">ไฟล์ / ชีต / แถว</th>
                   <th className="py-1.5 pr-3">วันที่</th>
                   <th className="py-1.5 pr-3">รายละเอียด / อ้างอิง</th>
                   <th className="py-1.5 text-right">ยอดเงินเข้า</th>
@@ -1130,7 +1379,11 @@ const SettlementsBankView: React.FC<{
               <tbody className="divide-y divide-amber-100">
                 {unmatchedBankLines.map((b) => (
                   <tr key={b.rowNumber}>
-                    <td className="font-mono-tabular py-1.5 pr-3">#{b.rowNumber}</td>
+                    <td className="font-mono-tabular py-1.5 pr-3">
+                      {b.sourceFile || 'Bank'}
+                      {b.sheetName ? ` [${b.sheetName}]` : ''} #
+                      {b.originalRowNumber ?? b.rowNumber}
+                    </td>
                     <td className="font-mono-tabular py-1.5 pr-3">{b.date || '-'}</td>
                     <td className="py-1.5 pr-3 text-slate-800">{b.reference || '-'}</td>
                     <td className="font-mono-tabular py-1.5 text-right font-semibold text-slate-900">

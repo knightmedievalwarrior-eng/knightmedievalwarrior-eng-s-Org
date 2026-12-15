@@ -6,9 +6,15 @@ import type {
   ColumnMapping,
   CsvRow,
   DeductionType,
+  DryRunSamplePair,
+  DryRunSideMetrics,
+  DryRunValidationReport,
+  EvidenceItem,
   EvidenceTier,
   ExceptionInfo,
   FinancialBreakdown,
+  MappingAssessment,
+  MappingConfidence,
   NormalizedRow,
   ObservedDeduction,
   OrderMultiRowMode,
@@ -177,6 +183,7 @@ const BREAKDOWN_PATTERNS: Record<BreakdownFieldKey, string[]> = {
   ],
   shippingChargedSatang: [
     'shipping charged',
+    'shipping fee charged',
     'shipping fee paid by buyer',
     'actual shipping fee',
     'seller shipping fee',
@@ -947,6 +954,7 @@ interface AggregatedOrder {
   satang: number;
   rowNumbers: number[];
   rawRows: CsvRow[];
+  normalizedRows: NormalizedRow[];
   dates: string[];
   statuses: string[];
   multiSkuDeduped: boolean;
@@ -959,6 +967,7 @@ interface AggregatedPayout {
   satang: number;
   rowNumbers: number[];
   rawRows: CsvRow[];
+  normalizedRows: NormalizedRow[];
   dates: string[];
   notes: string[];
   settlementIds: string[];
@@ -1025,6 +1034,7 @@ function aggregateValidOrders(
       satang,
       rowNumbers,
       rawRows,
+      normalizedRows: rows,
       dates,
       statuses,
       multiSkuDeduped,
@@ -1092,7 +1102,9 @@ function aggregateValidPayouts(
 
       legs.push({
         rowNumber: r.rowNumber,
+        originalRowNumber: r.rawRow.originalRowNumber ?? r.rowNumber,
         sourceFile: r.rawRow.sourceFile,
+        sheetName: r.rawRow.sheetName,
         settlementId: r.settlementId,
         payoutDate: r.date,
         amountSatang: amt,
@@ -1109,6 +1121,7 @@ function aggregateValidPayouts(
       satang,
       rowNumbers: rows.map((r) => r.rowNumber),
       rawRows: rows.map((r) => r.rawRow),
+      normalizedRows: rows,
       dates: Array.from(new Set(rows.map((r) => r.date).filter(Boolean) as string[])),
       notes: Array.from(
         new Set(rows.map((r) => r.statusOrNote).filter(Boolean) as string[])
@@ -1449,7 +1462,200 @@ function buildEvidenceBasedException(params: {
   };
 }
 
-function buildInvalidRecord(row: NormalizedRow, index: number): ReconciledRecord {
+function buildNormalizedRowEvidenceItems(
+  rows: NormalizedRow[],
+  fallbackFileName: string,
+  fallbackSheetName: string | undefined,
+  mapping: ColumnMapping,
+  options?: { multiSkuDeduped?: boolean; isQuarantined?: boolean; invalidReason?: string }
+): EvidenceItem[] {
+  const items: EvidenceItem[] = [];
+  const isOrder = rows[0]?.side === 'order';
+  const keyCol = isOrder ? mapping.orderKeyCol : mapping.payoutKeyCol;
+  const amountCol = isOrder ? mapping.orderAmountCol : mapping.payoutAmountCol;
+  const dateCol = isOrder ? mapping.orderDateCol : mapping.payoutDateCol;
+  const extraCol = isOrder ? mapping.orderStatusCol : mapping.payoutNoteCol;
+  const settlementCol = isOrder ? '' : mapping.payoutSettlementIdCol;
+
+  rows.forEach((row, idx) => {
+    const fileName = row.rawRow.sourceFile ?? fallbackFileName;
+    const sheetName = row.rawRow.sheetName ?? fallbackSheetName;
+    const originalRowNumber = row.rawRow.originalRowNumber ?? row.rowNumber;
+    const quarantinePrefix = options?.isQuarantined
+      ? `quarantined:${options.invalidReason ?? 'invalid_row'}:`
+      : '';
+
+    if (keyCol) {
+      items.push({
+        side: row.side,
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: keyCol,
+        rawValue: row.rawSourceRef,
+        normalizedValue: row.sourceRef || undefined,
+        field: isOrder ? 'orderKey' : 'payoutKey',
+        rule: `${quarantinePrefix}${isOrder ? 'order_key_normalized' : 'payout_key_normalized'}`,
+      });
+    }
+
+    if (amountCol) {
+      const amountRule = options?.isQuarantined
+        ? `${quarantinePrefix}amount_parse`
+        : isOrder
+          ? options?.multiSkuDeduped
+            ? idx === 0
+              ? 'multi_sku_deduped_order_total'
+              : 'multi_sku_duplicate_ignored'
+            : rows.length > 1
+              ? 'multi_row_sum'
+              : 'single_row_order_total'
+          : rows.length > 1
+            ? 'multi_leg_payout_sum'
+            : 'single_leg_payout';
+
+      items.push({
+        side: row.side,
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: amountCol,
+        rawValue: row.rawAmount,
+        normalizedValue:
+          row.amountSatang !== null
+            ? formatBaht(row.amountSatang, !isOrder)
+            : 'INVALID',
+        field: isOrder ? 'expectedAmount' : 'payoutAmount',
+        rule: amountRule,
+      });
+    }
+
+    if (settlementCol && row.settlementId) {
+      items.push({
+        side: row.side,
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: settlementCol,
+        rawValue: row.settlementId,
+        normalizedValue: row.settlementId.toUpperCase(),
+        field: 'payoutSettlementId',
+        rule: `${quarantinePrefix}settlement_group_key`,
+      });
+    }
+
+    if (dateCol && row.date) {
+      items.push({
+        side: row.side,
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: dateCol,
+        rawValue: row.date,
+        normalizedValue: parseDateString(row.date)?.ym ?? row.date,
+        field: isOrder ? 'orderDate' : 'payoutDate',
+        rule: `${quarantinePrefix}date_extracted`,
+      });
+    }
+
+    if (extraCol && row.statusOrNote) {
+      items.push({
+        side: row.side,
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: extraCol,
+        rawValue: row.statusOrNote,
+        field: isOrder ? 'orderStatus' : 'payoutNote',
+        rule: `${quarantinePrefix}${isOrder ? 'order_status_raw' : 'payout_note_or_tx_type'}`,
+      });
+    }
+
+    for (const d of row.observedDeductions) {
+      items.push({
+        side: row.side,
+        fileName: d.sourceFile ?? fileName,
+        sheetName: d.sheetName ?? sheetName,
+        originalRowNumber: d.rowNumber,
+        columnName: d.columnName,
+        rawValue: d.rawValue,
+        normalizedValue: formatBaht(d.normalizedSatang, true),
+        field: `deduction:${d.type}`,
+        rule: `${d.breakdownField}|${d.signRule}|${d.rawLabel}`,
+      });
+    }
+  });
+
+  return items;
+}
+
+function buildBankLineEvidenceItems(
+  lines: BankLineRecord[],
+  fallbackFileName: string,
+  fallbackSheetName: string | undefined,
+  mapping: ColumnMapping,
+  matchStatus: BankMatchStatus
+): EvidenceItem[] {
+  const items: EvidenceItem[] = [];
+  for (const bl of lines) {
+    const fileName = bl.sourceFile ?? fallbackFileName;
+    const sheetName = bl.sheetName ?? fallbackSheetName;
+    const originalRowNumber = bl.originalRowNumber ?? bl.rowNumber;
+    const rawAmt = mapping.bankAmountCol
+      ? (bl.rawRow.data[mapping.bankAmountCol] ?? '').trim()
+      : '';
+
+    if (mapping.bankAmountCol) {
+      items.push({
+        side: 'bank',
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: mapping.bankAmountCol,
+        rawValue: rawAmt || (bl.amountSatang / 100).toFixed(2),
+        normalizedValue: formatBaht(bl.amountSatang, true),
+        field:
+          matchStatus === 'ambiguous_amount_date'
+            ? 'bankCandidateAmount'
+            : 'bankMatchedAmount',
+        rule: matchStatus,
+      });
+    }
+    if (mapping.bankRefCol && bl.reference) {
+      items.push({
+        side: 'bank',
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: mapping.bankRefCol,
+        rawValue: bl.reference,
+        field: 'bankReference',
+        rule: matchStatus,
+      });
+    }
+    if (mapping.bankDateCol && bl.date) {
+      items.push({
+        side: 'bank',
+        fileName,
+        sheetName,
+        originalRowNumber,
+        columnName: mapping.bankDateCol,
+        rawValue: bl.date,
+        normalizedValue: parseDateString(bl.date)?.ym ?? bl.date,
+        field: 'bankDate',
+        rule: matchStatus,
+      });
+    }
+  }
+  return items;
+}
+
+function buildInvalidRecord(
+  row: NormalizedRow,
+  index: number,
+  sourceCsv: ParsedCsv,
+  mapping: ColumnMapping
+): ReconciledRecord {
   const amt = row.amountSatang ?? 0;
   const reasonLabel = row.validationMessage ?? 'แถวข้อมูลไม่สมบูรณ์';
   const exception = buildEvidenceBasedException({
@@ -1465,6 +1671,14 @@ function buildInvalidRecord(row: NormalizedRow, index: number): ReconciledRecord
     invalidSide: row.side,
     invalidMessage: reasonLabel,
   });
+
+  const evidenceItems = buildNormalizedRowEvidenceItems(
+    [row],
+    sourceCsv.fileName,
+    sourceCsv.sheetName,
+    mapping,
+    { isQuarantined: true, invalidReason: row.invalidReason }
+  );
 
   return {
     key: `INVALID_${row.side.toUpperCase()}_${row.rowNumber}_${index}`,
@@ -1492,6 +1706,7 @@ function buildInvalidRecord(row: NormalizedRow, index: number): ReconciledRecord
     payoutLegs: [],
     breakdown: createEmptyBreakdown(),
     observedDeductions: [],
+    evidenceItems,
     exception,
     hasAnomaly: true,
     anomalyMessages: [reasonLabel],
@@ -1521,6 +1736,7 @@ function parseBankStatementRows(
       warnings.push({
         side: 'bank',
         rowNumber: row.rowNumber,
+        sourceFile: row.sourceFile ?? bankCsv.fileName,
         type: 'invalid_amount',
         message: `Bank แถวที่ ${row.rowNumber}: ${parsed.error ?? 'ค่าเงินไม่ถูกต้อง'}`,
       });
@@ -1529,6 +1745,9 @@ function parseBankStatementRows(
 
     bankLines.push({
       rowNumber: row.rowNumber,
+      originalRowNumber: row.originalRowNumber ?? row.rowNumber,
+      sourceFile: row.sourceFile ?? bankCsv.fileName,
+      sheetName: row.sheetName ?? bankCsv.sheetName,
       date: mapping.bankDateCol ? (row.data[mapping.bankDateCol] ?? '').trim() : '',
       reference: mapping.bankRefCol ? (row.data[mapping.bankRefCol] ?? '').trim() : '',
       amountSatang: parsed.satang,
@@ -1674,6 +1893,7 @@ function buildSettlementsAndMatchBank(
       hasPartialRefunds,
       breakdown: summarizeObservedDeductions(entry.observedDeductions),
       observedDeductions: entry.observedDeductions,
+      evidenceItems: [],
     });
   }
 
@@ -1772,6 +1992,22 @@ function buildSettlementsAndMatchBank(
       stl.bankPostingDate = undefined;
       stl.bankMatchedSatang = 0;
       stl.bankDiffSatang = -getExpectedBankSatang(stl);
+    }
+
+    if (bankCsv) {
+      for (const stl of settlements) {
+        const linesToCite =
+          stl.matchedBankLines.length > 0
+            ? stl.matchedBankLines
+            : stl.candidateBankLines ?? [];
+        stl.evidenceItems = buildBankLineEvidenceItems(
+          linesToCite,
+          bankCsv.fileName,
+          bankCsv.sheetName,
+          mapping,
+          stl.bankMatchStatus
+        );
+      }
     }
 
     const unmatchedBankLines = bankLines.filter((b) => !usedBankRows.has(b.rowNumber));
@@ -1957,6 +2193,24 @@ export function reconcileData(
       anomalyMessages.push(crossPeriod.reason);
     }
 
+    const orderEvidence = orderSide
+      ? buildNormalizedRowEvidenceItems(
+          orderSide.normalizedRows,
+          orderCsv.fileName,
+          orderCsv.sheetName,
+          mapping,
+          { multiSkuDeduped: orderSide.multiSkuDeduped }
+        )
+      : [];
+    const payoutEvidence = payoutSide
+      ? buildNormalizedRowEvidenceItems(
+          payoutSide.normalizedRows,
+          payoutCsv.fileName,
+          payoutCsv.sheetName,
+          mapping
+        )
+      : [];
+
     const rec: ReconciledRecord = {
       key,
       displayKey: orderSide?.displayKey ?? payoutSide?.displayKey ?? key,
@@ -1982,6 +2236,7 @@ export function reconcileData(
       payoutLegs: payoutSide?.legs ?? [],
       breakdown: combinedBreakdown,
       observedDeductions,
+      evidenceItems: [...orderEvidence, ...payoutEvidence],
       multiSkuDeduped: orderSide?.multiSkuDeduped,
       hasPartialRefund,
       isCrossPeriod: crossPeriod.isCrossPeriod,
@@ -1996,9 +2251,16 @@ export function reconcileData(
   }
 
   const invalidRecords: ReconciledRecord[] = [
-    ...orderValidation.invalidRows.map((r, i) => buildInvalidRecord(r, i)),
+    ...orderValidation.invalidRows.map((r, i) =>
+      buildInvalidRecord(r, i, orderCsv, mapping)
+    ),
     ...payoutValidation.invalidRows.map((r, i) =>
-      buildInvalidRecord(r, i + orderValidation.invalidRows.length)
+      buildInvalidRecord(
+        r,
+        i + orderValidation.invalidRows.length,
+        payoutCsv,
+        mapping
+      )
     ),
   ];
 
@@ -2039,6 +2301,22 @@ export function reconcileData(
       mapping,
       toleranceSatang
     );
+
+  // Attach matched/candidate Bank EvidenceItems to every ReconciledRecord belonging to those settlements
+  if (hasBankStatement && settlements.length > 0) {
+    const settlementById = new Map(
+      settlements.map((s) => [s.settlementId.toUpperCase(), s])
+    );
+    for (const rec of validRecords) {
+      if (rec.settlementIds.length === 0) continue;
+      for (const sId of rec.settlementIds) {
+        const stl = settlementById.get(sId.toUpperCase());
+        if (stl && stl.evidenceItems.length > 0) {
+          rec.evidenceItems.push(...stl.evidenceItems);
+        }
+      }
+    }
+  }
 
   const bankMatchedCount = settlements.filter(
     (s) =>
@@ -2127,3 +2405,736 @@ export function reconcileData(
     ],
   };
 }
+
+interface FieldAliasSpec {
+  field: string;
+  side: 'order' | 'payout' | 'bank';
+  label: string;
+  required: boolean;
+  kind: 'key' | 'amount' | 'date' | 'text';
+  strongAliases: string[];
+  broadKeywords: string[];
+}
+
+const ASSESSMENT_FIELD_SPECS: FieldAliasSpec[] = [
+  {
+    field: 'orderKeyCol',
+    side: 'order',
+    label: 'Order: รหัสอ้างอิง',
+    required: true,
+    kind: 'key',
+    strongAliases: [
+      'order id',
+      'order_id',
+      'order sn',
+      'ordersn',
+      'order_sn',
+      'order number',
+      'order no',
+      'order no.',
+      'reference id',
+      'หมายเลขคำสั่งซื้อ',
+      'รหัสคำสั่งซื้อ',
+      'เลขออเดอร์',
+      'เลขที่คำสั่งซื้อ',
+    ],
+    broadKeywords: ['order item id', 'ref id', 'reference', 'order', 'ref', 'id', 'รหัสอ้างอิง', 'รหัส'],
+  },
+  {
+    field: 'orderAmountCol',
+    side: 'order',
+    label: 'Order: ยอดคาดหวัง',
+    required: true,
+    kind: 'amount',
+    strongAliases: [
+      'total amount',
+      'order total amount',
+      'order total',
+      'order amount',
+      'grand total',
+      'net sales',
+      'buyer paid',
+      'paid price',
+      'expected payout',
+      'expected payout amount',
+      'order subtotal',
+      'ยอดรวมคำสั่งซื้อ',
+      'ยอดชำระทั้งหมด',
+      'ยอดขายรวม',
+      'ยอดออเดอร์',
+    ],
+    broadKeywords: ['subtotal', 'settlement amount', 'amount', 'total', 'price', 'จำนวนเงินทั้งหมด', 'ยอดชำระ', 'ราคาสุทธิ', 'จำนวนเงิน', 'ยอด'],
+  },
+  {
+    field: 'payoutKeyCol',
+    side: 'payout',
+    label: 'Payout: รหัสอ้างอิง',
+    required: true,
+    kind: 'key',
+    strongAliases: [
+      'order id',
+      'order_id',
+      'order/adjustment id',
+      'order sn',
+      'ordersn',
+      'order_sn',
+      'order number',
+      'order no',
+      'order no.',
+      'reference id',
+      'หมายเลขคำสั่งซื้อ',
+      'รหัสคำสั่งซื้อ',
+      'เลขออเดอร์',
+      'เลขที่คำสั่งซื้อ',
+    ],
+    broadKeywords: ['order item id', 'ref id', 'reference', 'order', 'ref', 'id', 'รหัสอ้างอิง', 'รหัส'],
+  },
+  {
+    field: 'payoutAmountCol',
+    side: 'payout',
+    label: 'Payout: ยอดโอนจริง',
+    required: true,
+    kind: 'amount',
+    strongAliases: [
+      'total released amount',
+      'released amount',
+      'net payout',
+      'payout amount',
+      'total settlement amount',
+      'settlement amount',
+      'income amount',
+      'ยอดเงินที่โอน',
+      'ยอดโอนสุทธิ',
+      'จำนวนเงินที่ได้รับ',
+      'ยอดโอนจริง',
+      'เงินโอนเข้าบัญชี',
+      'รายได้สุทธิ',
+      'ยอดเงินโอน',
+    ],
+    broadKeywords: ['net amount', 'amount', 'payout', 'settlement', 'total', 'จำนวนเงิน', 'ยอดเงิน'],
+  },
+  {
+    field: 'payoutSettlementIdCol',
+    side: 'payout',
+    label: 'Payout: Settlement ID',
+    required: false,
+    kind: 'text',
+    strongAliases: SETTLEMENT_ID_PATTERNS,
+    broadKeywords: ['settlement', 'statement', 'batch', 'ชุดโอน'],
+  },
+  {
+    field: 'payoutDateCol',
+    side: 'payout',
+    label: 'Payout: วันที่โอน',
+    required: false,
+    kind: 'date',
+    strongAliases: [
+      'payout date',
+      'payout completed date',
+      'payout completed',
+      'release date',
+      'settlement time',
+      'settlement date',
+      'transaction date',
+      'วันที่โอน',
+      'วันที่ทำรายการ',
+    ],
+    broadKeywords: ['date', 'time', 'วันที่'],
+  },
+  {
+    field: 'orderDateCol',
+    side: 'order',
+    label: 'Order: วันที่สั่งซื้อ',
+    required: false,
+    kind: 'date',
+    strongAliases: [
+      'order creation date',
+      'created time',
+      'order date',
+      'paid time',
+      'วันที่สร้างคำสั่งซื้อ',
+      'วันที่สั่งซื้อ',
+    ],
+    broadKeywords: ['date', 'time', 'วันที่'],
+  },
+  {
+    field: 'bankAmountCol',
+    side: 'bank',
+    label: 'Bank: ยอดเงินเข้า',
+    required: false,
+    kind: 'amount',
+    strongAliases: [
+      'credit amount',
+      'credit',
+      'deposit',
+      'bank payout',
+      'ยอดเงินเข้า',
+      'เงินฝาก',
+    ],
+    broadKeywords: ['amount', 'จำนวนเงิน', 'ยอดเงิน'],
+  },
+  {
+    field: 'bankDateCol',
+    side: 'bank',
+    label: 'Bank: วันที่เงินเข้า',
+    required: false,
+    kind: 'date',
+    strongAliases: ['transaction date', 'posting date', 'วันที่ทำรายการ'],
+    broadKeywords: ['date', 'วันที่'],
+  },
+  {
+    field: 'bankRefCol',
+    side: 'bank',
+    label: 'Bank: อ้างอิง/รายละเอียด',
+    required: false,
+    kind: 'text',
+    strongAliases: ['reference / description', 'reference', 'settlement id', 'particulars'],
+    broadKeywords: ['ref', 'description', 'details', 'รายการ', 'รายละเอียด', 'อ้างอิง'],
+  },
+];
+
+function extractColumnSampleValues(
+  rows: CsvRow[],
+  col: string,
+  kind: FieldAliasSpec['kind']
+): string[] {
+  if (!col || rows.length === 0) return [];
+  const distinctValid: string[] = [];
+  const seen = new Set<string>();
+  let firstInvalid: string | null = null;
+  let blankSeen = false;
+
+  for (const row of rows) {
+    const raw = (row.data[col] ?? '').trim();
+    if (!raw) {
+      blankSeen = true;
+      continue;
+    }
+
+    let isInvalidSample = false;
+    if (kind === 'amount') {
+      isInvalidSample = parseMoneyToSatang(raw).satang === null;
+    } else if (kind === 'key') {
+      isInvalidSample = isScientificNotationRef(raw);
+    } else if (kind === 'date') {
+      isInvalidSample = parseDateString(raw) === null;
+    }
+
+    if (isInvalidSample && firstInvalid === null) {
+      firstInvalid = raw;
+      continue;
+    }
+
+    if (!seen.has(raw) && distinctValid.length < 4) {
+      seen.add(raw);
+      distinctValid.push(raw);
+    }
+    if (distinctValid.length >= 4 && firstInvalid !== null) break;
+  }
+
+  const samples = [...distinctValid];
+  if (firstInvalid !== null && samples.length < 5) {
+    samples.push(firstInvalid);
+  }
+  if (samples.length === 0 && blankSeen) {
+    samples.push('(ว่างทุกแถว)');
+  }
+  return samples.slice(0, 5);
+}
+
+function classifyHeaderMatch(
+  header: string,
+  allHeaders: string[],
+  spec: FieldAliasSpec
+): {
+  tier: 'exact_strong' | 'partial_strong' | 'broad' | 'none';
+  competingHeaders: string[];
+} {
+  const lower = header.toLowerCase().trim();
+  const isExactStrong = spec.strongAliases.some((a) => lower === a);
+  const isPartialStrong =
+    !isExactStrong && spec.strongAliases.some((a) => lower.includes(a));
+  const isBroad =
+    !isExactStrong &&
+    !isPartialStrong &&
+    spec.broadKeywords.some((k) => lower === k || lower.includes(k));
+
+  const competingHeaders = allHeaders.filter((h) => {
+    if (h === header) return false;
+    const hLower = h.toLowerCase().trim();
+    return spec.strongAliases.some((a) => hLower === a || hLower.includes(a));
+  });
+
+  if (isExactStrong) {
+    return { tier: 'exact_strong', competingHeaders };
+  }
+  if (isPartialStrong) {
+    return { tier: 'partial_strong', competingHeaders };
+  }
+  if (isBroad) {
+    return { tier: 'broad', competingHeaders };
+  }
+  return { tier: 'none', competingHeaders };
+}
+
+function assessSingleField(
+  spec: FieldAliasSpec,
+  selectedColumn: string,
+  csv: ParsedCsv | null
+): MappingAssessment {
+  const headers = csv?.headers ?? [];
+  const rows = csv?.rows ?? [];
+
+  if (!csv || csv.fatalError || rows.length === 0) {
+    return {
+      field: spec.field,
+      side: spec.side,
+      label: spec.label,
+      required: spec.required,
+      selectedColumn,
+      confidence: spec.required ? 'blocked' : 'low',
+      reasons: ['ยังไม่มีแถวข้อมูลที่ใช้ตรวจสอบได้'],
+      sampleValues: [],
+      parseRate: 0,
+    };
+  }
+
+  if (!selectedColumn) {
+    return {
+      field: spec.field,
+      side: spec.side,
+      label: spec.label,
+      required: spec.required,
+      selectedColumn: '',
+      confidence: spec.required || spec.field === 'bankAmountCol' ? 'blocked' : 'low',
+      reasons: [
+        spec.required
+          ? `ยังไม่ได้เลือกคอลัมน์สำหรับ "${spec.label}"`
+          : `ไม่ได้เลือกคอลัมน์ "${spec.label}"`,
+      ],
+      sampleValues: [],
+      parseRate: 0,
+    };
+  }
+
+  if (!headers.includes(selectedColumn)) {
+    return {
+      field: spec.field,
+      side: spec.side,
+      label: spec.label,
+      required: spec.required,
+      selectedColumn,
+      confidence: spec.required || spec.field === 'bankAmountCol' ? 'blocked' : 'low',
+      reasons: [`ไม่พบคอลัมน์ "${selectedColumn}" ในหัวตารางของไฟล์ปัจจุบัน`],
+      sampleValues: [],
+      parseRate: 0,
+    };
+  }
+
+  const totalRows = rows.length;
+  let parsedOk = 0;
+  let nonEmptyCount = 0;
+  const distinctValues = new Set<string>();
+
+  for (const row of rows) {
+    const raw = (row.data[selectedColumn] ?? '').trim();
+    if (raw) {
+      nonEmptyCount += 1;
+      if (spec.kind === 'key') {
+        distinctValues.add(normalizeReferenceKey(raw));
+      } else if (spec.kind === 'text') {
+        distinctValues.add(raw.toUpperCase());
+      }
+    }
+
+    if (spec.kind === 'amount') {
+      if (parseMoneyToSatang(raw).satang !== null) parsedOk += 1;
+    } else if (spec.kind === 'key') {
+      if (raw && !isScientificNotationRef(raw)) parsedOk += 1;
+    } else if (spec.kind === 'date') {
+      if (parseDateString(raw) !== null) parsedOk += 1;
+    } else {
+      if (raw) parsedOk += 1;
+    }
+  }
+
+  const parseRate = totalRows > 0 ? Math.round((parsedOk / totalRows) * 10000) / 10000 : 0;
+  const duplicateRate =
+    (spec.kind === 'key' || spec.kind === 'text') && nonEmptyCount > 0
+      ? Math.round(((nonEmptyCount - distinctValues.size) / nonEmptyCount) * 10000) /
+        10000
+      : undefined;
+
+  const sampleValues = extractColumnSampleValues(rows, selectedColumn, spec.kind);
+  const { tier, competingHeaders } = classifyHeaderMatch(selectedColumn, headers, spec);
+  const reasons: string[] = [];
+
+  if (tier === 'exact_strong') {
+    reasons.push(`ชื่อคอลัมน์ "${selectedColumn}" ตรงกับมาตรฐาน (Alias)`);
+  } else if (tier === 'partial_strong') {
+    reasons.push(`ชื่อคอลัมน์ "${selectedColumn}" ใกล้เคียงมาตรฐาน`);
+  } else if (tier === 'broad') {
+    reasons.push(`อิงจากคำค้นกว้าง ("${selectedColumn}") ควรตรวจดูตัวอย่างค่าก่อนยืนยัน`);
+  } else {
+    reasons.push(`ชื่อคอลัมน์ "${selectedColumn}" ไม่ตรง alias มาตรฐาน (เลือกโดยผู้ใช้หรือ fallback)`);
+  }
+
+  if (competingHeaders.length > 0) {
+    reasons.push(
+      `พบคอลัมน์อื่นที่ใกล้เคียงกันในไฟล์: ${competingHeaders.slice(0, 3).map((h) => `"${h}"`).join(', ')}`
+    );
+  }
+
+  const parsePct = Math.round(parseRate * 100);
+  if (spec.kind === 'amount') {
+    reasons.push(`แปลงเป็นยอดเงินสำเร็จ ${parsePct}% (${parsedOk.toLocaleString('th-TH')}/${totalRows.toLocaleString('th-TH')} แถว)`);
+  } else if (spec.kind === 'key') {
+    reasons.push(`อ่านรหัสอ้างอิงสมบูรณ์ ${parsePct}% (${parsedOk.toLocaleString('th-TH')}/${totalRows.toLocaleString('th-TH')} แถว)`);
+  } else if (spec.kind === 'date') {
+    reasons.push(`อ่านรูปแบบวันที่สำเร็จ ${parsePct}% (${parsedOk.toLocaleString('th-TH')}/${totalRows.toLocaleString('th-TH')} แถว)`);
+  } else {
+    reasons.push(`มีข้อมูลไม่ว่าง ${parsePct}% (${parsedOk.toLocaleString('th-TH')}/${totalRows.toLocaleString('th-TH')} แถว)`);
+  }
+
+  if (duplicateRate !== undefined && duplicateRate > 0) {
+    const dupPct = Math.round(duplicateRate * 100);
+    reasons.push(`พบค่าซ้ำ ${dupPct}% (ปกติสำหรับออเดอร์หลาย SKU หรือหลายรายการใน 1 Settlement)`);
+  }
+
+  let confidence: MappingConfidence;
+  const isCriticalAmountOrKey = spec.required || spec.field === 'bankAmountCol';
+  if (isCriticalAmountOrKey && parseRate < 0.3) {
+    confidence = 'blocked';
+    reasons.unshift(
+      `อัตราอ่านค่าได้เพียง ${parsePct}% (ต่ำกว่าเกณฑ์ขั้นต่ำ 30%) คอลัมน์ที่เลือกอาจผิดประเภท`
+    );
+  } else if (tier === 'broad' || tier === 'none') {
+    confidence = 'low';
+  } else if (
+    tier === 'partial_strong' ||
+    (tier === 'exact_strong' && competingHeaders.length > 0) ||
+    parseRate < 0.9
+  ) {
+    confidence = 'medium';
+  } else {
+    confidence = 'high';
+  }
+
+  return {
+    field: spec.field,
+    side: spec.side,
+    label: spec.label,
+    required: spec.required,
+    selectedColumn,
+    confidence,
+    reasons,
+    sampleValues,
+    parseRate,
+    duplicateRate,
+  };
+}
+
+export function assessColumnMapping(
+  orderCsv: ParsedCsv | null,
+  payoutCsv: ParsedCsv | null,
+  bankCsv: ParsedCsv | null,
+  mapping: ColumnMapping
+): MappingAssessment[] {
+  const hasBank = Boolean(bankCsv && !bankCsv.fatalError && bankCsv.rows.length > 0);
+  const assessments: MappingAssessment[] = [];
+
+  for (const spec of ASSESSMENT_FIELD_SPECS) {
+    if (spec.side === 'bank' && !hasBank) continue;
+
+    const csv =
+      spec.side === 'order' ? orderCsv : spec.side === 'payout' ? payoutCsv : bankCsv;
+    const selected = String(
+      mapping[spec.field as keyof ColumnMapping] ?? ''
+    );
+
+    // Include required fields always; include optional fields when mapped or for bankAmountCol when bank file exists
+    if (!spec.required && !selected && spec.field !== 'bankAmountCol') {
+      continue;
+    }
+
+    assessments.push(assessSingleField(spec, selected, csv));
+  }
+
+  return assessments;
+}
+
+function computeDryRunSideMetrics(
+  csv: ParsedCsv | null,
+  side: 'order' | 'payout',
+  keyCol: string,
+  amountCol: string,
+  dateCol: string,
+  extraCol: string,
+  settlementIdCol: string,
+  breakdownCols: BreakdownColumnMap,
+  otherHeaders: string[]
+): {
+  metrics: DryRunSideMetrics;
+  validKeyCounts: Map<string, number>;
+  firstRawByKey: Map<string, { rawKey: string; rawAmount: string }>;
+} {
+  if (!csv || csv.fatalError || csv.rows.length === 0) {
+    return {
+      metrics: {
+        totalRows: 0,
+        keyReadableRate: 0,
+        amountParseRate: 0,
+        duplicateKeyRowCount: 0,
+        duplicateKeyCount: 0,
+        negativeAmountCount: 0,
+        zeroAmountCount: 0,
+        quarantinedRowCount: 0,
+      },
+      validKeyCounts: new Map(),
+      firstRawByKey: new Map(),
+    };
+  }
+
+  const totalRows = csv.rows.length;
+  const hasKeyCol = Boolean(keyCol && csv.headers.includes(keyCol));
+  const hasAmountCol = Boolean(amountCol && csv.headers.includes(amountCol));
+
+  let readableKeyCount = 0;
+  let parsedAmountCount = 0;
+  let negativeAmountCount = 0;
+  let zeroAmountCount = 0;
+  const allKeyCounts = new Map<string, number>();
+
+  for (const row of csv.rows) {
+    if (hasKeyCol) {
+      const rawKey = (row.data[keyCol] ?? '').trim();
+      if (rawKey && !isScientificNotationRef(rawKey)) {
+        readableKeyCount += 1;
+        const normKey = normalizeReferenceKey(rawKey);
+        allKeyCounts.set(normKey, (allKeyCounts.get(normKey) ?? 0) + 1);
+      }
+    }
+    if (hasAmountCol) {
+      const rawAmt = (row.data[amountCol] ?? '').trim();
+      const parsed = parseMoneyToSatang(rawAmt);
+      if (parsed.satang !== null) {
+        parsedAmountCount += 1;
+        if (parsed.satang < 0) negativeAmountCount += 1;
+        else if (parsed.satang === 0) zeroAmountCount += 1;
+      }
+    }
+  }
+
+  let duplicateKeyCount = 0;
+  let duplicateKeyRowCount = 0;
+  for (const count of allKeyCounts.values()) {
+    if (count > 1) {
+      duplicateKeyCount += 1;
+      duplicateKeyRowCount += count;
+    }
+  }
+
+  let quarantinedRowCount = totalRows;
+  const validKeyCounts = new Map<string, number>();
+  const firstRawByKey = new Map<string, { rawKey: string; rawAmount: string }>();
+
+  if (hasKeyCol && hasAmountCol) {
+    const validation = validateAndNormalizeRows(
+      csv,
+      side,
+      keyCol,
+      amountCol,
+      dateCol,
+      extraCol,
+      settlementIdCol,
+      breakdownCols,
+      otherHeaders
+    );
+    quarantinedRowCount = validation.invalidRows.length;
+    for (const r of validation.validRows) {
+      validKeyCounts.set(r.sourceRef, (validKeyCounts.get(r.sourceRef) ?? 0) + 1);
+      if (!firstRawByKey.has(r.sourceRef)) {
+        firstRawByKey.set(r.sourceRef, {
+          rawKey: r.rawSourceRef,
+          rawAmount: r.rawAmount,
+        });
+      }
+    }
+  }
+
+  return {
+    metrics: {
+      totalRows,
+      keyReadableRate: Math.round((readableKeyCount / totalRows) * 10000) / 10000,
+      amountParseRate: Math.round((parsedAmountCount / totalRows) * 10000) / 10000,
+      duplicateKeyRowCount,
+      duplicateKeyCount,
+      negativeAmountCount,
+      zeroAmountCount,
+      quarantinedRowCount,
+    },
+    validKeyCounts,
+    firstRawByKey,
+  };
+}
+
+export function runDryRunValidation(
+  orderCsv: ParsedCsv | null,
+  payoutCsv: ParsedCsv | null,
+  mapping: ColumnMapping,
+  bankCsv: ParsedCsv | null = null
+): DryRunValidationReport {
+  const assessments = assessColumnMapping(orderCsv, payoutCsv, bankCsv, mapping);
+  const blockingReasons: string[] = [];
+
+  if (!orderCsv || orderCsv.fatalError || orderCsv.rows.length === 0) {
+    blockingReasons.push('ไฟล์ฝั่ง Order ไม่มีข้อมูลที่พร้อมตรวจสอบ');
+  }
+  if (!payoutCsv || payoutCsv.fatalError || payoutCsv.rows.length === 0) {
+    blockingReasons.push('ไฟล์ฝั่ง Payout ไม่มีข้อมูลที่พร้อมตรวจสอบ');
+  }
+
+  for (const item of assessments) {
+    if (item.required && item.confidence === 'blocked') {
+      blockingReasons.push(
+        `${item.label ?? item.field}: ${item.reasons[0] ?? 'การจับคู่ไม่พร้อมใช้งาน'}`
+      );
+    }
+  }
+
+  const orderPass = computeDryRunSideMetrics(
+    orderCsv,
+    'order',
+    mapping.orderKeyCol,
+    mapping.orderAmountCol,
+    mapping.orderDateCol,
+    mapping.orderStatusCol,
+    '',
+    mapping.breakdownCols,
+    payoutCsv?.headers ?? []
+  );
+
+  const payoutPass = computeDryRunSideMetrics(
+    payoutCsv,
+    'payout',
+    mapping.payoutKeyCol,
+    mapping.payoutAmountCol,
+    mapping.payoutDateCol,
+    mapping.payoutNoteCol,
+    mapping.payoutSettlementIdCol,
+    mapping.breakdownCols,
+    orderCsv?.headers ?? []
+  );
+
+  if (
+    orderPass.metrics.totalRows > 0 &&
+    orderPass.validKeyCounts.size === 0 &&
+    mapping.orderKeyCol &&
+    mapping.orderAmountCol
+  ) {
+    blockingReasons.push(
+      'ฝั่ง Order ไม่พบแถวที่ผ่านเกณฑ์ความถูกต้องเลย (ทุกแถวถูก Quarantine) กรุณาตรวจคอลัมน์รหัสและยอดเงิน'
+    );
+  }
+  if (
+    payoutPass.metrics.totalRows > 0 &&
+    payoutPass.validKeyCounts.size === 0 &&
+    mapping.payoutKeyCol &&
+    mapping.payoutAmountCol
+  ) {
+    blockingReasons.push(
+      'ฝั่ง Payout ไม่พบแถวที่ผ่านเกณฑ์ความถูกต้องเลย (ทุกแถวถูก Quarantine) กรุณาตรวจคอลัมน์รหัสและยอดเงิน'
+    );
+  }
+
+  let estimatedOrdersWithoutPayoutCount = 0;
+  let estimatedMatchedKeyCount = 0;
+  let estimatedOrphanPayoutKeyCount = 0;
+
+  for (const key of orderPass.validKeyCounts.keys()) {
+    if (payoutPass.validKeyCounts.has(key)) {
+      estimatedMatchedKeyCount += 1;
+    } else {
+      estimatedOrdersWithoutPayoutCount += 1;
+    }
+  }
+  for (const key of payoutPass.validKeyCounts.keys()) {
+    if (!orderPass.validKeyCounts.has(key)) {
+      estimatedOrphanPayoutKeyCount += 1;
+    }
+  }
+
+  const sampleRowPairs: DryRunSamplePair[] = [];
+  if (orderCsv && orderCsv.rows.length > 0 && mapping.orderKeyCol && mapping.orderAmountCol) {
+    for (const row of orderCsv.rows.slice(0, 5)) {
+      const rawKey = (row.data[mapping.orderKeyCol] ?? '').trim();
+      const rawAmt = (row.data[mapping.orderAmountCol] ?? '').trim();
+      const normKey = rawKey ? normalizeReferenceKey(rawKey) : '';
+      const matchedPayout = normKey ? payoutPass.firstRawByKey.get(normKey) : undefined;
+      sampleRowPairs.push({
+        rowNumber: row.rowNumber,
+        orderKey: rawKey || '(ว่าง)',
+        orderAmount: rawAmt || '(ว่าง)',
+        payoutMatchedKey: matchedPayout ? matchedPayout.rawKey : 'ไม่พบคู่ใน Payout',
+        payoutAmount: matchedPayout ? matchedPayout.rawAmount : '-',
+      });
+    }
+  }
+
+  let bankSummary: DryRunValidationReport['bank'];
+  if (bankCsv && !bankCsv.fatalError && bankCsv.rows.length > 0) {
+    const bTotal = bankCsv.rows.length;
+    const hasBankAmt = Boolean(
+      mapping.bankAmountCol && bankCsv.headers.includes(mapping.bankAmountCol)
+    );
+    const hasBankDate = Boolean(
+      mapping.bankDateCol && bankCsv.headers.includes(mapping.bankDateCol)
+    );
+    const hasBankRef = Boolean(
+      mapping.bankRefCol && bankCsv.headers.includes(mapping.bankRefCol)
+    );
+    let bAmtOk = 0;
+    let bDateOk = 0;
+    let bRefOk = 0;
+    let bNeg = 0;
+    let bZero = 0;
+    for (const row of bankCsv.rows) {
+      if (hasBankAmt) {
+        const p = parseMoneyToSatang((row.data[mapping.bankAmountCol] ?? '').trim());
+        if (p.satang !== null) {
+          bAmtOk += 1;
+          if (p.satang < 0) bNeg += 1;
+          else if (p.satang === 0) bZero += 1;
+        }
+      }
+      if (hasBankDate && parseDateString((row.data[mapping.bankDateCol] ?? '').trim())) {
+        bDateOk += 1;
+      }
+      if (hasBankRef && (row.data[mapping.bankRefCol] ?? '').trim()) {
+        bRefOk += 1;
+      }
+    }
+    bankSummary = {
+      totalRows: bTotal,
+      amountParseRate: Math.round((bAmtOk / bTotal) * 10000) / 10000,
+      dateParseRate: Math.round((bDateOk / bTotal) * 10000) / 10000,
+      refReadableRate: Math.round((bRefOk / bTotal) * 10000) / 10000,
+      negativeAmountCount: bNeg,
+      zeroAmountCount: bZero,
+    };
+  }
+
+  return {
+    canReconcile: blockingReasons.length === 0,
+    blockingReasons,
+    assessments,
+    order: orderPass.metrics,
+    payout: payoutPass.metrics,
+    bank: bankSummary,
+    estimatedOrdersWithoutPayoutCount,
+    estimatedMatchedKeyCount,
+    estimatedOrphanPayoutKeyCount,
+    sampleRowPairs,
+  };
+}
+

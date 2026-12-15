@@ -43,6 +43,7 @@ import { createReconcileCoordinator } from './utils/reconcileCoordinator';
 import {
   autoDetectMapping,
   createEmptyBreakdownCols,
+  runDryRunValidation,
 } from './utils/reconcileEngine';
 import {
   parseSelectedSheetInWorker,
@@ -89,6 +90,7 @@ export default function App() {
   const [reconcileResult, setReconcileResult] = useState<ReconcileResult | null>(null);
   const [pendingImports, setPendingImports] = useState<PendingFileImport[]>([]);
   const [isPreviewWorking, setIsPreviewWorking] = useState(false);
+  const [mappingConfirmed, setMappingConfirmed] = useState(false);
   const [appError, setAppError] = useState<AppError | null>(null);
   const [reconcileRetryNonce, setReconcileRetryNonce] = useState(0);
   const [restoreRetryNonce, setRestoreRetryNonce] = useState(0);
@@ -144,6 +146,7 @@ export default function App() {
           setToleranceSatang(savedSession.toleranceSatang);
         }
         setActiveRecipeId(savedSession.activeRecipeId ?? null);
+        setMappingConfirmed(Boolean(savedSession.mappingConfirmed));
       }
       if (
         (!recipesRes.ok && !recipesRes.unavailable) ||
@@ -184,6 +187,7 @@ export default function App() {
         mapping,
         toleranceSatang,
         activeRecipeId,
+        mappingConfirmed,
       });
       if (!res.ok && !res.unavailable) {
         console.error('[App] IndexedDB persist error:', res.error);
@@ -203,7 +207,16 @@ export default function App() {
       void persistSessionNow();
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [isRestored, orderFiles, payoutFiles, bankFiles, mapping, toleranceSatang, activeRecipeId]);
+  }, [
+    isRestored,
+    orderFiles,
+    payoutFiles,
+    bankFiles,
+    mapping,
+    toleranceSatang,
+    activeRecipeId,
+    mappingConfirmed,
+  ]);
 
   const activeRecipe = useMemo(
     () => recipes.find((r) => r.id === activeRecipeId) ?? null,
@@ -226,6 +239,7 @@ export default function App() {
     nextBank: ParsedCsv[],
     recipeOverride: MappingRecipe | null = activeRecipe
   ) => {
+    setMappingConfirmed(false);
     const mOrder = mergeParsedFiles(nextOrder, 'order');
     const mPayout = mergeParsedFiles(nextPayout, 'payout');
     const mBank = mergeParsedFiles(nextBank, 'bank');
@@ -522,6 +536,7 @@ export default function App() {
     setActiveRecipeId(null);
     setMapping(autoDetectMapping(demoOrder, demoPayout, demoBank));
     setToleranceSatang(1);
+    setMappingConfirmed(true);
     setStatusFilter('all');
     setActiveView('orders');
   };
@@ -533,6 +548,7 @@ export default function App() {
     setBankFiles([]);
     setPendingImports([]);
     setMapping(EMPTY_MAPPING);
+    setMappingConfirmed(false);
     setStatusFilter('all');
     setActiveView('orders');
     setActiveRecipeId(null);
@@ -634,6 +650,7 @@ export default function App() {
 
   const handleSelectRecipe = (recipeId: string) => {
     setAppError(null);
+    setMappingConfirmed(false);
     if (!recipeId) {
       setActiveRecipeId(null);
       setMapping(autoDetectMapping(orderCsv, payoutCsv, bankCsv));
@@ -684,9 +701,42 @@ export default function App() {
   );
   const hasBankFatalError = Boolean(bankCsv?.fatalError);
 
-  // Run reconciliation inside Web Worker so 50k+ rows never freeze UI
+  const dryRunReport = useMemo(() => {
+    if (!bothValid || !orderCsv || !payoutCsv) return null;
+    return runDryRunValidation(
+      orderCsv,
+      payoutCsv,
+      mapping,
+      hasBankFatalError ? null : bankCsv
+    );
+  }, [bothValid, orderCsv, payoutCsv, mapping, bankCsv, hasBankFatalError]);
+
+  const handleChangeMapping = (nextMapping: ColumnMapping) => {
+    setMappingConfirmed(false);
+    setMapping(nextMapping);
+  };
+
+  const handleChangeTolerance = (satang: number) => {
+    setMappingConfirmed(false);
+    setToleranceSatang(satang);
+  };
+
+  const handleConfirmMapping = () => {
+    if (!dryRunReport?.canReconcile) return;
+    setAppError(null);
+    setMappingConfirmed(true);
+  };
+
+  // Run reconciliation inside Web Worker ONLY after Dry-Run passes AND user confirms mapping
   useEffect(() => {
-    if (!bothValid || !orderCsv || !payoutCsv || hasBankFatalError) {
+    if (
+      !bothValid ||
+      !orderCsv ||
+      !payoutCsv ||
+      hasBankFatalError ||
+      !mappingConfirmed ||
+      !dryRunReport?.canReconcile
+    ) {
       coordinatorRef.current?.invalidate();
       return;
     }
@@ -707,6 +757,8 @@ export default function App() {
   }, [
     bothValid,
     hasBankFatalError,
+    mappingConfirmed,
+    dryRunReport?.canReconcile,
     orderCsv,
     payoutCsv,
     bankCsv,
@@ -907,8 +959,8 @@ export default function App() {
           </section>
         )}
 
-        {/* Step 2: Column Mapping, Saved Recipes & Schema Drift */}
-        {bothValid && orderCsv && payoutCsv && (
+        {/* Step 2: Column Mapping, Confidence, Dry-Run, Saved Recipes & Schema Drift */}
+        {bothValid && orderCsv && payoutCsv && dryRunReport && (
           <ColumnMappingPanel
             orderCsv={orderCsv}
             payoutCsv={payoutCsv}
@@ -919,8 +971,12 @@ export default function App() {
             recipes={recipes}
             activeRecipeId={activeRecipeId}
             schemaDrift={schemaDrift}
-            onChangeMapping={setMapping}
-            onChangeTolerance={setToleranceSatang}
+            dryRunReport={dryRunReport}
+            mappingConfirmed={mappingConfirmed}
+            isReconciling={isReconciling}
+            onConfirmMapping={handleConfirmMapping}
+            onChangeMapping={handleChangeMapping}
+            onChangeTolerance={handleChangeTolerance}
             onSaveRecipe={(name) => void handleSaveRecipe(name)}
             onUpdateActiveRecipe={() => void handleUpdateActiveRecipe()}
             onSelectRecipe={handleSelectRecipe}
@@ -929,7 +985,12 @@ export default function App() {
         )}
 
         {/* Step 3 & 4: Summary KPIs & Reconciliation Table */}
-        {bothValid && !hasBankFatalError && reconcileResult && hasRequiredMapping && (
+        {bothValid &&
+          !hasBankFatalError &&
+          mappingConfirmed &&
+          dryRunReport?.canReconcile &&
+          reconcileResult &&
+          hasRequiredMapping && (
           <>
             <SummaryMetrics
               summary={reconcileResult.summary}

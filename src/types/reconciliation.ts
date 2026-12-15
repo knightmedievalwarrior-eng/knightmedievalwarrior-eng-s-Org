@@ -12,6 +12,7 @@ export type StatusFilter =
   | 'issues'
   | 'partial_refund'
   | 'cross_period'
+  | 'shipping_gap'
   | 'unknown_reason'
   | ReconcileStatus
   | EvidenceTier;
@@ -275,6 +276,7 @@ export interface PersistedSession {
   mapping: ColumnMapping;
   toleranceSatang: number;
   activeRecipeId: string | null;
+  mappingConfirmed?: boolean;
   updatedAt: number;
 }
 
@@ -303,9 +305,23 @@ export interface NormalizedRow {
   rawRow: CsvRow;
 }
 
+export interface EvidenceItem {
+  side: 'order' | 'payout' | 'bank';
+  fileName: string;
+  sheetName?: string;
+  originalRowNumber: number;
+  columnName: string;
+  rawValue: string;
+  normalizedValue?: string;
+  field: string;
+  rule: string;
+}
+
 export interface PayoutLeg {
   rowNumber: number;
+  originalRowNumber?: number;
   sourceFile?: string;
+  sheetName?: string;
   settlementId?: string;
   payoutDate?: string;
   amountSatang: number;
@@ -342,6 +358,7 @@ export interface ReconciledRecord {
   payoutLegs: PayoutLeg[];
   breakdown: FinancialBreakdown;
   observedDeductions: ObservedDeduction[];
+  evidenceItems: EvidenceItem[];
   multiSkuDeduped?: boolean;
   hasPartialRefund?: boolean;
   isCrossPeriod?: boolean;
@@ -364,7 +381,9 @@ export type BankMatchStatus =
 
 export interface BankLineRecord {
   rowNumber: number;
+  originalRowNumber?: number;
   sourceFile?: string;
+  sheetName?: string;
   date: string;
   reference: string;
   amountSatang: number;
@@ -395,6 +414,7 @@ export interface SettlementGroup {
   hasPartialRefunds: boolean;
   breakdown: FinancialBreakdown;
   observedDeductions: ObservedDeduction[];
+  evidenceItems: EvidenceItem[];
 }
 
 export interface ReconcileSummary {
@@ -464,4 +484,77 @@ export interface AppError {
   relatedTarget?: string;
   technicalDetail?: string;
 }
+
+export type MappingConfidence = 'high' | 'medium' | 'low' | 'blocked';
+
+export interface MappingAssessment {
+  field: string;
+  side?: 'order' | 'payout' | 'bank';
+  label?: string;
+  required?: boolean;
+  selectedColumn: string;
+  confidence: MappingConfidence;
+  reasons: string[];
+  sampleValues: string[];
+  parseRate?: number;
+  duplicateRate?: number;
+}
+
+export interface DryRunSideMetrics {
+  totalRows: number;
+  keyReadableRate: number;
+  amountParseRate: number;
+  duplicateKeyRowCount: number;
+  duplicateKeyCount: number;
+  negativeAmountCount: number;
+  zeroAmountCount: number;
+  quarantinedRowCount: number;
+}
+
+export interface DryRunSamplePair {
+  rowNumber: number;
+  orderKey: string;
+  orderAmount: string;
+  payoutMatchedKey: string;
+  payoutAmount: string;
+}
+
+export interface DryRunValidationReport {
+  canReconcile: boolean;
+  blockingReasons: string[];
+  assessments: MappingAssessment[];
+  order: DryRunSideMetrics;
+  payout: DryRunSideMetrics;
+  bank?: {
+    totalRows: number;
+    amountParseRate: number;
+    dateParseRate: number;
+    refReadableRate: number;
+    negativeAmountCount: number;
+    zeroAmountCount: number;
+  };
+  estimatedOrdersWithoutPayoutCount: number;
+  estimatedMatchedKeyCount: number;
+  estimatedOrphanPayoutKeyCount: number;
+  sampleRowPairs: DryRunSamplePair[];
+}
+
+export interface ClaimEvidenceBundleFiles {
+  'claim-index.csv': string;
+  'order-evidence.csv': string;
+  'payout-evidence.csv': string;
+  'bank-evidence.csv': string;
+  'calculation.csv': string;
+  'readme.txt': string;
+}
+
+export interface ClaimEvidenceBundle {
+  files: ClaimEvidenceBundleFiles;
+  claimCount: number;
+  orderEvidenceRowCount: number;
+  payoutEvidenceRowCount: number;
+  bankEvidenceRowCount: number;
+  calculationRowCount: number;
+}
+
 

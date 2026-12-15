@@ -2,15 +2,21 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   Bookmark,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Play,
   Save,
+  ShieldAlert,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import type {
   BreakdownFieldKey,
   ColumnMapping,
+  DryRunValidationReport,
+  MappingAssessment,
+  MappingConfidence,
   MappingRecipe,
   OrderMultiRowMode,
   ParsedCsv,
@@ -29,12 +35,90 @@ interface ColumnMappingPanelProps {
   recipes: MappingRecipe[];
   activeRecipeId: string | null;
   schemaDrift: SchemaDriftReport | null;
+  dryRunReport: DryRunValidationReport;
+  mappingConfirmed: boolean;
+  isReconciling: boolean;
+  onConfirmMapping: () => void;
   onChangeMapping: (next: ColumnMapping) => void;
   onChangeTolerance: (satang: number) => void;
   onSaveRecipe: (name: string) => void;
   onUpdateActiveRecipe: () => void;
   onSelectRecipe: (recipeId: string) => void;
   onDeleteRecipe: (recipeId: string) => void;
+}
+
+const CONFIDENCE_STYLE: Record<
+  MappingConfidence,
+  { badge: string; border: string; label: string }
+> = {
+  high: {
+    badge: 'bg-emerald-100 text-emerald-800',
+    border: 'border-slate-300',
+    label: 'High',
+  },
+  medium: {
+    badge: 'bg-blue-100 text-blue-800',
+    border: 'border-blue-300',
+    label: 'Medium',
+  },
+  low: {
+    badge: 'bg-amber-100 text-amber-900',
+    border: 'border-amber-400',
+    label: 'Low',
+  },
+  blocked: {
+    badge: 'bg-red-100 text-red-800',
+    border: 'border-red-400',
+    label: 'Blocked',
+  },
+};
+
+function renderFieldAssessment(assessment?: MappingAssessment) {
+  if (!assessment) return null;
+  const style = CONFIDENCE_STYLE[assessment.confidence];
+  const parsePct =
+    assessment.parseRate !== undefined ? Math.round(assessment.parseRate * 100) : null;
+
+  return (
+    <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <span
+          className={`inline-flex items-center rounded px-1.5 py-0.5 font-semibold ${style.badge}`}
+        >
+          ความมั่นใจ: {style.label}
+        </span>
+        <div className="flex items-center gap-2 text-slate-600 tabular-nums">
+          {parsePct !== null && <span>อ่านได้ {parsePct}%</span>}
+          {assessment.duplicateRate !== undefined && assessment.duplicateRate > 0 && (
+            <span>ซ้ำ {Math.round(assessment.duplicateRate * 100)}%</span>
+          )}
+        </div>
+      </div>
+
+      {assessment.reasons.length > 0 && (
+        <p className="mt-1.5 leading-snug text-slate-600">
+          {assessment.reasons[0]}
+        </p>
+      )}
+
+      {assessment.sampleValues.length > 0 && (
+        <div className="mt-1.5">
+          <span className="text-[10px] font-medium text-slate-500">ตัวอย่างค่าดิบ: </span>
+          <div className="mt-0.5 flex flex-wrap gap-1">
+            {assessment.sampleValues.map((val, idx) => (
+              <code
+                key={`${val}-${idx}`}
+                className="max-w-[140px] truncate rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-800"
+                title={val}
+              >
+                {val}
+              </code>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
@@ -47,6 +131,10 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
   recipes,
   activeRecipeId,
   schemaDrift,
+  dryRunReport,
+  mappingConfirmed,
+  isReconciling,
+  onConfirmMapping,
   onChangeMapping,
   onChangeTolerance,
   onSaveRecipe,
@@ -57,7 +145,12 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
   const [showOptional, setShowOptional] = useState(false);
   const [showBreakdownCols, setShowBreakdownCols] = useState(false);
   const [showWarnings, setShowWarnings] = useState(false);
+  const [showSamplePairs, setShowSamplePairs] = useState(true);
   const [recipeNameInput, setRecipeNameInput] = useState('');
+
+  const assessmentByField = new Map<string, MappingAssessment>(
+    dryRunReport.assessments.map((a) => [a.field, a])
+  );
 
   const missingRequiredMapping =
     !mapping.orderKeyCol ||
@@ -95,6 +188,11 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
   );
   const mappedBreakdownCount = Object.values(mapping.breakdownCols).filter(Boolean).length;
 
+  const orderKeyAssm = assessmentByField.get('orderKeyCol');
+  const orderAmtAssm = assessmentByField.get('orderAmountCol');
+  const payoutKeyAssm = assessmentByField.get('payoutKeyCol');
+  const payoutAmtAssm = assessmentByField.get('payoutAmountCol');
+
   return (
     <section
       id="mapping-section"
@@ -104,10 +202,10 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 id="mapping-heading" className="text-base font-semibold text-slate-900">
-            จับคู่คอลัมน์และสูตรการตั้งค่า (Mapping Recipe)
+            จับคู่คอลัมน์ ความมั่นใจ และผลตรวจ Dry-Run
           </h2>
           <p className="mt-0.5 text-sm text-slate-500">
-            บันทึกสูตรคอลัมน์ไว้ใช้ซ้ำทุกเดือน และเตือนทันทีหากหัวตารางไฟล์เดือนใหม่เปลี่ยนไป (พบ {mappedBreakdownCount}/13 ฟิลด์)
+            ตรวจสอบความมั่นใจ ตัวอย่างค่าดิบ และสถิติ Dry-Run ก่อนกดยืนยันกระทบยอด (พบ Breakdown {mappedBreakdownCount}/13 ฟิลด์)
           </p>
         </div>
 
@@ -277,7 +375,11 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
             value={mapping.orderKeyCol}
             onChange={(e) => updateField('orderKeyCol', e.target.value)}
             className={`mt-1.5 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none ${
-              !mapping.orderKeyCol ? 'border-amber-400' : 'border-slate-300'
+              orderKeyAssm
+                ? CONFIDENCE_STYLE[orderKeyAssm.confidence].border
+                : !mapping.orderKeyCol
+                  ? 'border-amber-400'
+                  : 'border-slate-300'
             }`}
           >
             <option value="">-- เลือกคอลัมน์ --</option>
@@ -287,6 +389,7 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
               </option>
             ))}
           </select>
+          {renderFieldAssessment(orderKeyAssm)}
         </div>
 
         <div>
@@ -301,7 +404,11 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
             value={mapping.orderAmountCol}
             onChange={(e) => updateField('orderAmountCol', e.target.value)}
             className={`mt-1.5 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none ${
-              !mapping.orderAmountCol ? 'border-amber-400' : 'border-slate-300'
+              orderAmtAssm
+                ? CONFIDENCE_STYLE[orderAmtAssm.confidence].border
+                : !mapping.orderAmountCol
+                  ? 'border-amber-400'
+                  : 'border-slate-300'
             }`}
           >
             <option value="">-- เลือกคอลัมน์ --</option>
@@ -311,6 +418,7 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
               </option>
             ))}
           </select>
+          {renderFieldAssessment(orderAmtAssm)}
         </div>
 
         <div>
@@ -325,7 +433,11 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
             value={mapping.payoutKeyCol}
             onChange={(e) => updateField('payoutKeyCol', e.target.value)}
             className={`mt-1.5 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none ${
-              !mapping.payoutKeyCol ? 'border-amber-400' : 'border-slate-300'
+              payoutKeyAssm
+                ? CONFIDENCE_STYLE[payoutKeyAssm.confidence].border
+                : !mapping.payoutKeyCol
+                  ? 'border-amber-400'
+                  : 'border-slate-300'
             }`}
           >
             <option value="">-- เลือกคอลัมน์ --</option>
@@ -335,6 +447,7 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
               </option>
             ))}
           </select>
+          {renderFieldAssessment(payoutKeyAssm)}
         </div>
 
         <div>
@@ -349,7 +462,11 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
             value={mapping.payoutAmountCol}
             onChange={(e) => updateField('payoutAmountCol', e.target.value)}
             className={`mt-1.5 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none ${
-              !mapping.payoutAmountCol ? 'border-amber-400' : 'border-slate-300'
+              payoutAmtAssm
+                ? CONFIDENCE_STYLE[payoutAmtAssm.confidence].border
+                : !mapping.payoutAmountCol
+                  ? 'border-amber-400'
+                  : 'border-slate-300'
             }`}
           >
             <option value="">-- เลือกคอลัมน์ --</option>
@@ -359,7 +476,216 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
               </option>
             ))}
           </select>
+          {renderFieldAssessment(payoutAmtAssm)}
         </div>
+      </div>
+
+      {/* Dry-Run Validation Report & Confirmation Gate */}
+      <div
+        className={`mt-5 rounded-xl border p-4 ${
+          !dryRunReport.canReconcile
+            ? 'border-red-300 bg-red-50/40'
+            : mappingConfirmed
+              ? 'border-emerald-200 bg-emerald-50/35'
+              : 'border-blue-200 bg-blue-50/40'
+        }`}
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              {!dryRunReport.canReconcile ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+              ) : (
+                <CheckCircle2
+                  className={`h-4 w-4 shrink-0 ${
+                    mappingConfirmed ? 'text-emerald-600' : 'text-blue-700'
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+              <h3 className="text-sm font-semibold text-slate-900">
+                ผลตรวจ Dry-Run ก่อนเริ่มกระทบยอด
+              </h3>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-600">
+              {!dryRunReport.canReconcile
+                ? 'พบข้อผิดพลาดในคอลัมน์จำเป็นหรือข้อมูลไม่เพียงพอ ระบบจึงยังไม่เริ่มคำนวณเพื่อป้องกันผลลัพธ์ผิดพลาด'
+                : mappingConfirmed
+                  ? 'ยืนยันการจับคู่คอลัมน์รอบนี้แล้ว และกำลังแสดงผลกระทบยอดจากตารางด้านล่าง'
+                  : 'กรุณาตรวจสอบตัวเลข Dry-Run และตัวอย่างค่าดิบด้านล่าง แล้วกดยืนยันเพื่อเริ่มคำนวณกระทบยอด'}
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {dryRunReport.sampleRowPairs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSamplePairs((v) => !v)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                {showSamplePairs ? 'ซ่อนตัวอย่างค่าดิบ' : 'ดูตัวอย่างค่าดิบ'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={!dryRunReport.canReconcile || mappingConfirmed || isReconciling}
+              onClick={onConfirmMapping}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                mappingConfirmed && dryRunReport.canReconcile
+                  ? 'bg-emerald-700 text-white opacity-90 cursor-default'
+                  : 'bg-blue-700 text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300'
+              }`}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {mappingConfirmed && dryRunReport.canReconcile
+                  ? 'ยืนยัน Mapping แล้ว'
+                  : 'ยืนยัน Mapping และเริ่มกระทบยอด'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {!dryRunReport.canReconcile && dryRunReport.blockingReasons.length > 0 && (
+          <ul className="mt-3 list-disc space-y-1 rounded-lg border border-red-200 bg-white px-6 py-2.5 text-xs text-red-800">
+            {dryRunReport.blockingReasons.map((reason, idx) => (
+              <li key={idx}>{reason}</li>
+            ))}
+          </ul>
+        )}
+
+        {/* Dry-Run Side Metrics Grid */}
+        <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-3">
+          <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
+            <div className="font-semibold text-slate-900">
+              Order ({dryRunReport.order.totalRows.toLocaleString('th-TH')} แถว)
+            </div>
+            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 tabular-nums">
+              <dt className="text-slate-500">Key อ่านได้:</dt>
+              <dd className="text-right font-semibold text-slate-900">
+                {Math.round(dryRunReport.order.keyReadableRate * 100)}%
+              </dd>
+              <dt className="text-slate-500">Amount อ่านได้:</dt>
+              <dd className="text-right font-semibold text-slate-900">
+                {Math.round(dryRunReport.order.amountParseRate * 100)}%
+              </dd>
+              <dt className="text-slate-500">Duplicate Key:</dt>
+              <dd className="text-right font-medium text-slate-800">
+                {dryRunReport.order.duplicateKeyCount.toLocaleString('th-TH')} key (
+                {dryRunReport.order.duplicateKeyRowCount.toLocaleString('th-TH')} แถว)
+              </dd>
+              <dt className="text-slate-500">Negative / Zero:</dt>
+              <dd className="text-right font-medium text-slate-800">
+                -{dryRunReport.order.negativeAmountCount.toLocaleString('th-TH')} · 0:{' '}
+                {dryRunReport.order.zeroAmountCount.toLocaleString('th-TH')}
+              </dd>
+              <dt className="text-slate-500">ถูก Quarantine:</dt>
+              <dd
+                className={`text-right font-semibold ${
+                  dryRunReport.order.quarantinedRowCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                }`}
+              >
+                {dryRunReport.order.quarantinedRowCount.toLocaleString('th-TH')} แถว
+              </dd>
+            </dl>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
+            <div className="font-semibold text-slate-900">
+              Payout ({dryRunReport.payout.totalRows.toLocaleString('th-TH')} แถว)
+            </div>
+            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 tabular-nums">
+              <dt className="text-slate-500">Key อ่านได้:</dt>
+              <dd className="text-right font-semibold text-slate-900">
+                {Math.round(dryRunReport.payout.keyReadableRate * 100)}%
+              </dd>
+              <dt className="text-slate-500">Amount อ่านได้:</dt>
+              <dd className="text-right font-semibold text-slate-900">
+                {Math.round(dryRunReport.payout.amountParseRate * 100)}%
+              </dd>
+              <dt className="text-slate-500">Duplicate Key:</dt>
+              <dd className="text-right font-medium text-slate-800">
+                {dryRunReport.payout.duplicateKeyCount.toLocaleString('th-TH')} key (
+                {dryRunReport.payout.duplicateKeyRowCount.toLocaleString('th-TH')} แถว)
+              </dd>
+              <dt className="text-slate-500">Negative / Zero:</dt>
+              <dd className="text-right font-medium text-slate-800">
+                -{dryRunReport.payout.negativeAmountCount.toLocaleString('th-TH')} · 0:{' '}
+                {dryRunReport.payout.zeroAmountCount.toLocaleString('th-TH')}
+              </dd>
+              <dt className="text-slate-500">ถูก Quarantine:</dt>
+              <dd
+                className={`text-right font-semibold ${
+                  dryRunReport.payout.quarantinedRowCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                }`}
+              >
+                {dryRunReport.payout.quarantinedRowCount.toLocaleString('th-TH')} แถว
+              </dd>
+            </dl>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
+            <div className="font-semibold text-slate-900">ประมาณการจับคู่เบื้องต้น</div>
+            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 tabular-nums">
+              <dt className="text-slate-500">ออเดอร์ที่พบ Payout:</dt>
+              <dd className="text-right font-semibold text-emerald-700">
+                {dryRunReport.estimatedMatchedKeyCount.toLocaleString('th-TH')} ออเดอร์
+              </dd>
+              <dt className="text-slate-500">Order ที่ไม่มี Payout:</dt>
+              <dd
+                className={`text-right font-semibold ${
+                  dryRunReport.estimatedOrdersWithoutPayoutCount > 0
+                    ? 'text-amber-700'
+                    : 'text-slate-800'
+                }`}
+              >
+                {dryRunReport.estimatedOrdersWithoutPayoutCount.toLocaleString('th-TH')} ออเดอร์
+              </dd>
+              <dt className="text-slate-500">Payout ไม่มี Order:</dt>
+              <dd className="text-right font-medium text-slate-800">
+                {dryRunReport.estimatedOrphanPayoutKeyCount.toLocaleString('th-TH')} รายการ
+              </dd>
+              {dryRunReport.bank && (
+                <>
+                  <dt className="text-slate-500">Bank อ่านยอดเข้าได้:</dt>
+                  <dd className="text-right font-semibold text-slate-900">
+                    {Math.round(dryRunReport.bank.amountParseRate * 100)}% (
+                    {dryRunReport.bank.totalRows.toLocaleString('th-TH')} แถว)
+                  </dd>
+                </>
+              )}
+            </dl>
+          </div>
+        </div>
+
+        {/* Raw Sample Value Comparison Table */}
+        {showSamplePairs && dryRunReport.sampleRowPairs.length > 0 && (
+          <div className="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <thead className="bg-slate-50 text-[11px] font-semibold text-slate-700">
+                <tr>
+                  <th className="px-3 py-2">แถว</th>
+                  <th className="px-3 py-2">Order Key ({mapping.orderKeyCol || '-'})</th>
+                  <th className="px-3 py-2">Order Amount ({mapping.orderAmountCol || '-'})</th>
+                  <th className="px-3 py-2">คู่ใน Payout ({mapping.payoutKeyCol || '-'})</th>
+                  <th className="px-3 py-2">Payout Amount ({mapping.payoutAmountCol || '-'})</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                {dryRunReport.sampleRowPairs.map((pair) => (
+                  <tr key={pair.rowNumber}>
+                    <td className="px-3 py-1.5 text-slate-400">#{pair.rowNumber}</td>
+                    <td className="px-3 py-1.5 text-slate-900">{pair.orderKey}</td>
+                    <td className="px-3 py-1.5 text-slate-800">{pair.orderAmount}</td>
+                    <td className="px-3 py-1.5 text-slate-700">{pair.payoutMatchedKey}</td>
+                    <td className="px-3 py-1.5 text-slate-800">{pair.payoutAmount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {showOptional && (
@@ -382,6 +708,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                   </option>
                 ))}
               </select>
+              {mapping.payoutSettlementIdCol &&
+                renderFieldAssessment(assessmentByField.get('payoutSettlementIdCol'))}
             </div>
 
             <div>
@@ -401,6 +729,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                   </option>
                 ))}
               </select>
+              {mapping.payoutDateCol &&
+                renderFieldAssessment(assessmentByField.get('payoutDateCol'))}
             </div>
 
             <div>
@@ -439,6 +769,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                   </option>
                 ))}
               </select>
+              {mapping.orderDateCol &&
+                renderFieldAssessment(assessmentByField.get('orderDateCol'))}
             </div>
 
             <div>
@@ -518,6 +850,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                       </option>
                     ))}
                   </select>
+                  {mapping.bankDateCol &&
+                    renderFieldAssessment(assessmentByField.get('bankDateCol'))}
                 </div>
 
                 <div>
@@ -537,6 +871,7 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                       </option>
                     ))}
                   </select>
+                  {renderFieldAssessment(assessmentByField.get('bankAmountCol'))}
                 </div>
 
                 <div>
@@ -556,6 +891,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
                       </option>
                     ))}
                   </select>
+                  {mapping.bankRefCol &&
+                    renderFieldAssessment(assessmentByField.get('bankRefCol'))}
                 </div>
               </div>
             </div>
