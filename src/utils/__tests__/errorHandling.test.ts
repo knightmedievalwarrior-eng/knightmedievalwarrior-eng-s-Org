@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  copyTextWithFallback,
+  formatAppErrorForCopy,
+} from '../../components/AppErrorBanner';
 import { AppErrorBoundary } from '../../components/AppErrorBoundary';
 import { DEMO_ORDER_CSV, DEMO_PAYOUT_CSV } from '../../data/demoDataset';
 import type { WorkerRequest, WorkerResponse } from '../../workers/reconcile.worker';
@@ -373,5 +377,50 @@ describe('Step 2: Error handling, worker failures, stale results & IndexedDB fai
       errorName: 'TypeError',
       errorMessage: 'Cannot read properties of undefined',
     });
+  });
+
+  it('formats AppError details safely for copy-to-clipboard feedback', () => {
+    const formatted = formatAppErrorForCopy(
+      {
+        stage: 'reconcile',
+        message: 'ประมวลผลกระทบยอดล้มเหลว',
+        technicalDetail: 'RangeError: out of memory',
+        relatedTarget: 'orders_dec.csv',
+        requestId: 7,
+        retryable: true,
+      },
+      {
+        timestamp: '2026-12-15T06:55:00.000Z',
+        userAgent: 'TestAgent/1.0',
+      }
+    );
+
+    expect(formatted).toContain('=== PGR Error Report ===');
+    expect(formatted).toContain('Time: 2026-12-15T06:55:00.000Z');
+    expect(formatted).toContain('(reconcile)');
+    expect(formatted).toContain('Target: orders_dec.csv');
+    expect(formatted).toContain('Request ID: #7');
+    expect(formatted).toContain('Retryable: yes');
+    expect(formatted).toContain('Message: ประมวลผลกระทบยอดล้มเหลว');
+    expect(formatted).toContain('RangeError: out of memory');
+    expect(formatted).toContain('Browser: TestAgent/1.0');
+  });
+
+  it('copies formatted error via navigator.clipboard and returns false cleanly when unavailable', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+
+    const copied = await copyTextWithFallback('PGR Error Report');
+    expect(copied).toBe(true);
+    expect(writeText).toHaveBeenCalledWith('PGR Error Report');
+
+    // When clipboard API rejects and DOM document is unavailable (node env)
+    vi.stubGlobal('navigator', {
+      clipboard: {
+        writeText: vi.fn().mockRejectedValue(new Error('Permission denied')),
+      },
+    });
+    const failed = await copyTextWithFallback('PGR Error Report');
+    expect(failed).toBe(false);
   });
 });

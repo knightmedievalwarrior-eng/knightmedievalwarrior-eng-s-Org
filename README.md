@@ -6,6 +6,9 @@
 > ประมวลผลไฟล์ใน browser ระหว่างใช้งาน ข้อมูลที่อัปโหลดจะไม่ถูกส่งไป server โดย flow ปัจจุบัน
 > *(ยังไม่มี PWA / Service Worker offline cache — การรีโหลดหน้าเว็บยังต้องใช้อินเทอร์เน็ต)*
 
+> **หมายเหตุเกี่ยวกับข้อมูลตัวอย่างและ Fixtures:**
+> ชุดข้อมูลทั้งหมดใน `src/data/demoDataset.ts`, `src/data/goldenFixtures.ts` และ `src/data/fixtures/` เป็น **ข้อมูลสมมติ (Synthetic Mock Data)** ที่สร้างขึ้นเพื่อจำลองโครงสร้างหัวคอลัมน์ (Column Schemas) ของ Shopee, TikTok Shop และ Lazada Seller Center สำหรับการทดสอบและสาธิตเท่านั้น — **ไม่ใช่ข้อมูลจริงของร้านค้าหรือผู้ซื้อที่นำมาลบ PII**
+
 ---
 
 ## คำสั่งหลักในการพัฒนาและตรวจสอบ
@@ -42,7 +45,7 @@ npm run benchmark   # รันชุดทดสอบสเกลและห�
 | 100,000 | 195,200 | 13.49 MB | 61 ms | 867 ms | 231 ms | 2,956 ms | 45,328 ms | 1,592 ms | 52.69 MB | 679.58 MB | 1,013.38 MB | 2,303.30 MB | **OK (Heavy)** |
 | 200,000 | 400,000 | ~27 MB | — | — | — | — | — | — | — | ~1.35 GB (est.) | — | >4,096 MB | **TIMEOUT / OOM** (เกิน 65s GC thrash ที่ heap cap 2 GB และเกิน 4 GB RAM ในรอบรันเต็ม) |
 
-#### 2. Anonymized Seller Center Dataset (ขยายจาก `src/data/goldenFixtures.ts` ของ Shopee + TikTok + Lazada)
+#### 2. Synthetic Seller-Schema Mock Dataset (ข้อมูลสมมติจำลองหัวคอลัมน์จาก `src/data/goldenFixtures.ts` ของ Shopee + TikTok + Lazada — ไม่ใช่ข้อมูลจริง)
 | Rows / Side | Total Input Rows | Raw CSV | Read (`arrayBuffer`) | Parse | Merge | Dry-Run | Reconcile | Save IDB Sim | Session Size | Result Object Size | Heap Delta | RSS | Status / Failure Mode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | 10,000 | 19,757 | 1.26 MB | 6 ms | 124 ms | 82 ms | 311 ms | 2,449 ms | 123 ms | 4.83 MB | 37.52 MB | 63.22 MB | 305.53 MB | **OK** |
@@ -74,7 +77,7 @@ npm run benchmark   # รันชุดทดสอบสเกลและห�
 | --- | --- | --- |
 | 1. Service Worker / PWA | **ไม่มี** | `dist/` มีเฉพาะ `index.html`, `assets/index-*.js`, `assets/index-*.css`, `assets/reconcile.worker-*.js` ไม่มี `sw.js` หรือ `manifest.webmanifest` (`/sw.js` และ `/manifest.webmanifest` คืนค่า HTML fallback) |
 | 2. Network-off Reload Test | **ไม่ผ่านเมื่อรีโหลดหน้าเว็บ** | `vite preview` ตอบ `Cache-Control: no-cache` และไม่มี Service Worker จึงไม่สามารถเปิด/รีโหลดหน้าเว็บใหม่ได้เมื่อปิดอินเทอร์เน็ต (หน้าเว็บที่เปิดค้างไว้แล้วสามารถประมวลผลไฟล์ใน RAM/Worker ต่อได้) |
-| 3. Network Requests ใน Production | **มีเฉพาะ Same-origin + Google Fonts** | `dist/index.html` โหลด `/assets/index-*.js`, `/assets/index-*.css`, Web Worker `/assets/reconcile.worker-*.js` และมี external `<link>` ไป `https://fonts.googleapis.com` กับ `https://fonts.gstatic.com` — **ไม่มี** analytics, remote API, หรือ source map (`*.map` = 0 ไฟล์) |
-| 4. AI / Server Dependencies | **ไม่มีการเรียกใช้งาน** | `package.json` มีเพียง `react`, `react-dom`, `lucide-react`, `xlsx` (`metadata.json` คงค่า capability metadata ของแพลตฟอร์มไว้เท่านั้น ไม่มีการติดตั้งหรือเรียก LLM/API ใด ๆ ในโค้ด) |
+| 3. Network Requests ใน Production | **Same-origin เท่านั้น (0 external requests)** | `dist/index.html` โหลดเฉพาะ `/assets/index-*.js`, `/assets/index-*.css`, `/assets/reconcile.worker-*.js` และฟอนต์ self-hosted (`@fontsource/ibm-plex-sans-thai`, `@fontsource/plus-jakarta-sans`, `@fontsource/ibm-plex-mono`) จาก origin เดียวกัน — **ไม่มี** Google Fonts CDN, analytics, remote API, หรือ source map (`*.map` = 0 ไฟล์) |
+| 4. AI / Server Dependencies | **ไม่มีการเรียกใช้งาน** | `package.json` มีเพียง `react`, `react-dom`, `lucide-react`, `xlsx` — ไม่มี SDK หรือ API ของ AI/LLM ใด ๆ ในโค้ด (`metadata.json` คงฟิลด์ `majorCapabilities` ตามข้อกำหนดแพลตฟอร์ม AI Studio เท่านั้น) |
 | 5. การลบข้อมูล IndexedDB และ Reset Session | **มีครบทั้งสองระดับ** | ปุ่ม **"ล้าง Session ปัจจุบัน"** (`clearSessionWithResult`) ลบไฟล์ใน Session ปัจจุบัน, ลบ Recipe รายตัวได้ และปุ่ม **"ลบข้อมูล IndexedDB ทั้งหมด"** (`clearAllLocalDataWithResult`) ล้างทั้ง `sessions` และ `recipes` ออกจาก IndexedDB |
 | 6. การ Export ไฟล์ | **ดาวน์โหลดในเครื่อง 100%** | Export CSV และ ZIP (`claim-evidence-bundle.zip`) สร้างผ่าน `new Blob(...)` + `URL.createObjectURL(blob)` ในเบราว์เซอร์โดยไม่ส่งออกไปยัง server |

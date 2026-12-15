@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertOctagon,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -14,7 +16,7 @@ interface AppErrorBannerProps {
   onDismiss?: () => void;
 }
 
-const STAGE_LABELS: Record<AppErrorStage, string> = {
+export const STAGE_LABELS: Record<AppErrorStage, string> = {
   parse: 'ขั้นตอนอ่านไฟล์ (Parse)',
   reconcile: 'ขั้นตอนประมวลผลกระทบยอด (Reconcile)',
   restore: 'ขั้นตอนกู้คืนข้อมูล (IndexedDB Restore)',
@@ -22,12 +24,106 @@ const STAGE_LABELS: Record<AppErrorStage, string> = {
   guard: 'ตรวจสอบขนาดไฟล์/หน่วยความจำ (Guard)',
 };
 
+export function formatAppErrorForCopy(
+  error: AppError,
+  options?: { timestamp?: string; userAgent?: string }
+): string {
+  const timestamp = options?.timestamp ?? new Date().toISOString();
+  const userAgent =
+    options?.userAgent ??
+    (typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown');
+
+  const lines = [
+    '=== PGR Error Report ===',
+    `Time: ${timestamp}`,
+    `Stage: ${STAGE_LABELS[error.stage]} (${error.stage})`,
+  ];
+
+  if (error.relatedTarget) {
+    lines.push(`Target: ${error.relatedTarget}`);
+  }
+  if (typeof error.requestId === 'number') {
+    lines.push(`Request ID: #${error.requestId}`);
+  }
+
+  lines.push(`Retryable: ${error.retryable ? 'yes' : 'no'}`);
+  lines.push(`Message: ${error.message}`);
+
+  if (error.technicalDetail) {
+    lines.push(`Technical Detail:\n${error.technicalDetail}`);
+  }
+
+  lines.push(`Browser: ${userAgent}`);
+  return lines.join('\n');
+}
+
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.select();
+
+  try {
+    return typeof document.execCommand === 'function'
+      ? document.execCommand('copy')
+      : false;
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 export const AppErrorBanner: React.FC<AppErrorBannerProps> = ({
   error,
   onRetry,
   onDismiss,
 }) => {
   const [showDetails, setShowDetails] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>(
+    'idle'
+  );
+
+  useEffect(() => {
+    setCopyStatus('idle');
+    setShowDetails(false);
+  }, [error]);
+
+  useEffect(() => {
+    if (copyStatus === 'idle') return;
+    const timer = window.setTimeout(() => setCopyStatus('idle'), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus]);
+
+  const handleCopyError = async () => {
+    const formatted = formatAppErrorForCopy(error);
+    const ok = await copyTextWithFallback(formatted);
+    setCopyStatus(ok ? 'copied' : 'failed');
+    if (!ok && error.technicalDetail) {
+      setShowDetails(true);
+    }
+  };
 
   return (
     <div
@@ -89,6 +185,34 @@ export const AppErrorBanner: React.FC<AppErrorBannerProps> = ({
                   <span>ลองใหม่อีกครั้ง</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => void handleCopyError()}
+                data-testid="copy-error-button"
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  copyStatus === 'copied'
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                    : 'border-red-300 bg-white text-red-800 hover:bg-red-100/60'
+                }`}
+              >
+                {copyStatus === 'copied' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>คัดลอกข้อมูล error แล้ว</span>
+                  </>
+                ) : copyStatus === 'failed' ? (
+                  <>
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>คัดลอกไม่สำเร็จ (กรุณาคัดลอกเอง)</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>คัดลอกข้อมูล error</span>
+                  </>
+                )}
+              </button>
 
               {error.technicalDetail && (
                 <button

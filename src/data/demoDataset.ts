@@ -1,3 +1,6 @@
+/**
+ * Synthetic mock demo dataset (ข้อมูลสมมติสำหรับสาธิตการใช้งานในแอป — ไม่ใช่ข้อมูลจริงของร้านค้าหรือลูกค้า)
+ */
 export const DEMO_ORDER_FILENAME = 'demo_orders_shopee_tiktok_lazada.csv';
 export const DEMO_PAYOUT_FILENAME = 'demo_payouts_dec_2026.csv';
 export const DEMO_BANK_FILENAME = 'demo_bank_statement_dec_2026.csv';

@@ -309,7 +309,7 @@ describe('Step 7: Mapping Confidence & Dry-Run Validation', () => {
     });
   });
 
-  it('passes dry-run checks across demo and anonymized golden fixtures and stays consistent with reconcileData()', () => {
+  it('passes dry-run checks across demo and synthetic seller-schema golden fixtures (ข้อมูลสมมติ) and stays consistent with reconcileData()', () => {
     const cases = [
       {
         name: 'demo',

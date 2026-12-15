@@ -421,7 +421,7 @@ describe('P1 Unit Tests: 13 Breakdown Fields, Multi-Settlement, Bank Statement &
   });
 });
 
-describe('P0/P1 Golden Fixtures: Shopee, TikTok Shop, Lazada (Anonymized)', () => {
+describe('P0/P1 Golden Fixtures: Shopee, TikTok Shop, Lazada (Synthetic Mock — ข้อมูลสมมติ)', () => {
   it('reconciles Shopee golden fixture accurately including Bank Statement matching', () => {
     const { result } = runFixture(SHOPEE_GOLDEN_FIXTURE);
     expect(result.summary.matchedCount).toBe(3);

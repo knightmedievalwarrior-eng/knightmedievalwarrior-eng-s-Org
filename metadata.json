@@ -1,6 +1,6 @@
 {
   "name": "PGR — Order-to-Payout Reconciliation",
-  "description": "เครื่องมือกระทบยอดคำสั่งซื้อและยอดโอนเงินแบบ Local-First 100% สำหรับผู้ขาย Shopee, TikTok Shop และ Lazada",
+  "description": "เครื่องมือกระทบยอดคำสั่งซื้อและยอดโอนเงิน ประมวลผลไฟล์ใน browser ระหว่างใช้งาน (ไม่ส่งไฟล์ที่อัปโหลดไป server โดย flow ปัจจุบัน) สำหรับผู้ขาย Shopee, TikTok Shop และ Lazada",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

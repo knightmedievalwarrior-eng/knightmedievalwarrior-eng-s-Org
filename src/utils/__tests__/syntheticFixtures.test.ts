@@ -1,3 +1,6 @@
+/**
+ * Synthetic mock fixture contract tests (ข้อมูลสมมติสำหรับทดสอบ — ไม่ใช่ข้อมูลจริงของร้านค้าหรือลูกค้า).
+ */
 import { describe, expect, it } from 'vitest';
 import shopeeBankRaw from '../../data/fixtures/shopee/bank.csv?raw';
 import shopeeExpected from '../../data/fixtures/shopee/expected.json';
@@ -179,7 +182,7 @@ function sumExportedCsv(csvText: string) {
   };
 }
 
-describe('Step 4: Anonymized Real-Schema Golden Fixtures & Expected Contracts', () => {
+describe('Step 4: Synthetic Seller-Schema Golden Fixtures (ข้อมูลสมมติ) & Expected Contracts', () => {
   it.each(FIXTURE_CASES)(
     '[$expected.platform] matches all expected.json metrics, granular fees, settlements, bank statuses, unknowns & invalid reasons',
     (item) => {

@@ -19,7 +19,7 @@ import {
   runDryRunValidation,
 } from '../src/utils/reconcileEngine';
 
-type DatasetKind = 'synthetic' | 'anonymized';
+type DatasetKind = 'synthetic' | 'seller-schema-mock';
 
 interface BenchmarkRow {
   dataset: DatasetKind;
@@ -128,11 +128,11 @@ function generateSyntheticBuffers(rowsPerSide: number): {
 }
 
 /**
- * Expands the anonymized golden Seller Center schemas (Shopee + TikTok + Lazada)
- * while preserving exact real-world header names, Thai/EN labels, multi-SKU rows,
- * partial refunds, and settlement batches.
+ * Expands synthetic mock fixtures (ข้อมูลสมมติ ไม่ใช่ข้อมูลจริง) modeled after
+ * Shopee + TikTok + Lazada Seller Center column schemas while preserving exact
+ * header names, Thai/EN labels, multi-SKU rows, partial refunds, and settlement batches.
  */
-function generateAnonymizedBuffers(rowsPerSide: number): {
+function generateSellerSchemaMockBuffers(rowsPerSide: number): {
   orderBuffers: Array<{ name: string; buf: ArrayBuffer }>;
   payoutBuffers: Array<{ name: string; buf: ArrayBuffer }>;
   bankBuffers: Array<{ name: string; buf: ArrayBuffer }>;
@@ -173,7 +173,7 @@ function generateAnonymizedBuffers(rowsPerSide: number): {
     if (mod3 === 0) {
       const id = `2612${String(i).padStart(6, '0')}SHP`;
       shopeeOrders.push(
-        `${id},Completed,2026-12-${day} 10:20,SKU-SERUM-${i % 40},Face Serum Anonymized,1,${amount.toFixed(2)}`
+        `${id},Completed,2026-12-${day} 10:20,SKU-SERUM-${i % 40},Face Serum Mock,1,${amount.toFixed(2)}`
       );
       if (!isPending) {
         const stl = `SHP-STL-${batch}`;
@@ -233,16 +233,16 @@ function generateAnonymizedBuffers(rowsPerSide: number): {
 
   return {
     orderBuffers: [
-      { name: `shopee_orders_anon_${rowsPerSide}.csv`, buf: sO },
-      { name: `tiktok_orders_anon_${rowsPerSide}.csv`, buf: tO },
-      { name: `lazada_orders_anon_${rowsPerSide}.csv`, buf: lO },
+      { name: `shopee_orders_mock_${rowsPerSide}.csv`, buf: sO },
+      { name: `tiktok_orders_mock_${rowsPerSide}.csv`, buf: tO },
+      { name: `lazada_orders_mock_${rowsPerSide}.csv`, buf: lO },
     ],
     payoutBuffers: [
-      { name: `shopee_payouts_anon_${rowsPerSide}.csv`, buf: sP },
-      { name: `tiktok_payouts_anon_${rowsPerSide}.csv`, buf: tP },
-      { name: `lazada_payouts_anon_${rowsPerSide}.csv`, buf: lP },
+      { name: `shopee_payouts_mock_${rowsPerSide}.csv`, buf: sP },
+      { name: `tiktok_payouts_mock_${rowsPerSide}.csv`, buf: tP },
+      { name: `lazada_payouts_mock_${rowsPerSide}.csv`, buf: lP },
     ],
-    bankBuffers: [{ name: `bank_anon_${rowsPerSide}.csv`, buf: b }],
+    bankBuffers: [{ name: `bank_mock_${rowsPerSide}.csv`, buf: b }],
     totalBytes:
       sO.byteLength +
       tO.byteLength +
@@ -264,7 +264,7 @@ async function runSingleTier(
   const generated =
     dataset === 'synthetic'
       ? generateSyntheticBuffers(rowsPerSide)
-      : generateAnonymizedBuffers(rowsPerSide);
+      : generateSellerSchemaMockBuffers(rowsPerSide);
 
   const makeBlobs = (items: Array<{ name: string; buf: ArrayBuffer }>) =>
     items.map((item) => ({
@@ -469,7 +469,7 @@ async function main() {
     'Note: IndexedDB persistence in Node is simulated via V8 structuredClone + v8.serialize payload bytes (browser IndexedDB adds disk transaction commit time & quota checks).\n'
   );
 
-  const datasets: DatasetKind[] = ['synthetic', 'anonymized'];
+  const datasets: DatasetKind[] = ['synthetic', 'seller-schema-mock'];
   const tiers = [10_000, 50_000, 100_000, 200_000];
 
   for (const dataset of datasets) {
