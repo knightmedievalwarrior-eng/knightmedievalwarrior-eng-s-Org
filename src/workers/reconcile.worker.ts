@@ -52,7 +52,16 @@ export type WorkerRequest =
       toleranceSatang: number;
     };
 
+export type WorkerProgressStage = 'read' | 'parse' | 'merge' | 'reconcile';
+
 export type WorkerResponse =
+  | {
+      type: 'PROGRESS';
+      requestId: number;
+      stage: WorkerProgressStage;
+      detail?: string;
+      percent?: number;
+    }
   | {
       type: 'SCAN_RESULT';
       requestId: number;
@@ -83,6 +92,22 @@ export type WorkerResponse =
       detail?: string;
     };
 
+function postProgress(
+  requestId: number,
+  stage: WorkerProgressStage,
+  detail?: string,
+  percent?: number
+) {
+  const progress: WorkerResponse = {
+    type: 'PROGRESS',
+    requestId,
+    stage,
+    detail,
+    percent,
+  };
+  self.postMessage(progress);
+}
+
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   const requestId =
@@ -92,9 +117,20 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
 
   try {
     if (msg?.type === 'SCAN_FILES') {
-      const scanResults = msg.files.map((f) =>
-        scanSpreadsheet(f.buffer, f.name, f.size, msg.side, f.headerRowOverrides)
-      );
+      const total = Math.max(1, msg.files.length);
+      const scanResults: SpreadsheetScanResult[] = [];
+      for (let i = 0; i < msg.files.length; i++) {
+        const f = msg.files[i];
+        postProgress(
+          msg.requestId,
+          'parse',
+          `กำลังสแกนโครงสร้างไฟล์ ${f.name} (${i + 1}/${total})`,
+          Math.round(((i + 0.5) / total) * 100)
+        );
+        scanResults.push(
+          scanSpreadsheet(f.buffer, f.name, f.size, msg.side, f.headerRowOverrides)
+        );
+      }
       const response: WorkerResponse = {
         type: 'SCAN_RESULT',
         requestId: msg.requestId,
@@ -103,6 +139,12 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       };
       self.postMessage(response);
     } else if (msg?.type === 'PARSE_SELECTED_SHEET') {
+      postProgress(
+        msg.requestId,
+        'parse',
+        `กำลังแยกแถวข้อมูลจาก ${msg.fileName}${msg.sheetName ? ` (ชีต ${msg.sheetName})` : ''}`,
+        50
+      );
       const parsed = parseSelectedSheet(
         msg.buffer,
         msg.fileName,
@@ -118,9 +160,19 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       };
       self.postMessage(response);
     } else if (msg?.type === 'PARSE_FILES') {
-      const parsedFiles = msg.files.map((f) =>
-        parseSpreadsheetBuffer(f.buffer, f.name, f.size, msg.side)
-      );
+      const total = Math.max(1, msg.files.length);
+      const parsedFiles: ParsedCsv[] = [];
+      for (let i = 0; i < msg.files.length; i++) {
+        const f = msg.files[i];
+        postProgress(
+          msg.requestId,
+          'parse',
+          `กำลังแปลงข้อมูล ${f.name} (${i + 1}/${total})`,
+          Math.round(((i + 0.5) / total) * 70)
+        );
+        parsedFiles.push(parseSpreadsheetBuffer(f.buffer, f.name, f.size, msg.side));
+      }
+      postProgress(msg.requestId, 'merge', 'กำลังรวมไฟล์และตรวจสอบหัวตาราง', 85);
       const merged = mergeParsedFiles(parsedFiles, msg.side);
       const response: WorkerResponse = {
         type: 'PARSE_RESULT',
@@ -131,12 +183,28 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       };
       self.postMessage(response);
     } else if (msg?.type === 'RECONCILE') {
+      const totalRows =
+        msg.orderCsv.rows.length +
+        msg.payoutCsv.rows.length +
+        (msg.bankCsv?.rows.length ?? 0);
+      postProgress(
+        msg.requestId,
+        'reconcile',
+        `กำลังจับคู่และคำนวณ ${totalRows.toLocaleString('th-TH')} แถวใน Web Worker...`,
+        35
+      );
       const result = reconcileData(
         msg.orderCsv,
         msg.payoutCsv,
         msg.mapping,
         msg.toleranceSatang,
         msg.bankCsv
+      );
+      postProgress(
+        msg.requestId,
+        'reconcile',
+        'จัดทำสรุปผลกระทบยอดเรียบร้อย กำลังส่งกลับหน้าจอ...',
+        95
       );
       const response: WorkerResponse = {
         type: 'RECONCILE_RESULT',

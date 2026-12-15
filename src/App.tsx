@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Database, Loader2, RotateCcw, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  Database,
+  Loader2,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { AppErrorBanner } from './components/AppErrorBanner';
 import { ColumnMappingPanel } from './components/ColumnMappingPanel';
 import { FileDropZone } from './components/FileDropZone';
@@ -20,6 +28,7 @@ import type {
   MappingRecipe,
   ParsedCsv,
   PendingFileImport,
+  ProcessingProgress,
   ReconcileResult,
   StatusFilter,
 } from './types/reconciliation';
@@ -31,6 +40,7 @@ import {
 } from './utils/importWorkflow';
 import {
   applyRecipeToCurrentHeaders,
+  clearAllLocalDataWithResult,
   clearSessionWithResult,
   deleteRecipeWithResult,
   detectSchemaDrift,
@@ -39,6 +49,10 @@ import {
   saveRecipeWithResult,
   saveSessionWithResult,
 } from './utils/indexedDbStorage';
+import {
+  assessDatasetScale,
+  validateFilesBeforeRead,
+} from './utils/memoryGuards';
 import { createReconcileCoordinator } from './utils/reconcileCoordinator';
 import {
   autoDetectMapping,
@@ -46,10 +60,12 @@ import {
   runDryRunValidation,
 } from './utils/reconcileEngine';
 import {
+  cancelActiveWorkerRequests,
   parseSelectedSheetInWorker,
   reconcileInWorker,
   rescanBufferInWorker,
   scanFilesInWorker,
+  WorkerCancelledError,
 } from './utils/workerClient';
 
 const EMPTY_MAPPING: ColumnMapping = {
@@ -92,10 +108,13 @@ export default function App() {
   const [isPreviewWorking, setIsPreviewWorking] = useState(false);
   const [mappingConfirmed, setMappingConfirmed] = useState(false);
   const [appError, setAppError] = useState<AppError | null>(null);
+  const [progress, setProgress] = useState<ProcessingProgress | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
   const [reconcileRetryNonce, setReconcileRetryNonce] = useState(0);
   const [restoreRetryNonce, setRestoreRetryNonce] = useState(0);
 
   const nextImportIdRef = useRef(1);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
   const lastFailedParseRef = useRef<{
     files: File[];
     side: 'order' | 'payout' | 'bank';
@@ -108,8 +127,14 @@ export default function App() {
       onStateChange: (state) => {
         setIsReconciling(state.isReconciling);
         setReconcileResult(state.reconcileResult);
+        if (state.cancelled) {
+          setProgress(null);
+          setMappingConfirmed(false);
+          setCancelNotice('ยกเลิกคำสั่งกระทบยอดแล้ว สามารถปรับคอลัมน์หรือแบ่งไฟล์เพื่อเริ่มใหม่ได้');
+        }
         if (state.appError) {
           console.error('[App] Reconciliation error:', state.appError.technicalDetail);
+          setProgress(null);
           setAppError(state.appError);
         } else if (!state.preserveNonReconcileError) {
           setAppError(null);
@@ -120,10 +145,22 @@ export default function App() {
     });
   }
 
+  const isAnyJobBusy =
+    isLoadingOrder ||
+    isLoadingPayout ||
+    isLoadingBank ||
+    isReconciling ||
+    isPreviewWorking;
+
   // Merge multi-file arrays deterministically
   const orderCsv = useMemo(() => mergeParsedFiles(orderFiles, 'order'), [orderFiles]);
   const payoutCsv = useMemo(() => mergeParsedFiles(payoutFiles, 'payout'), [payoutFiles]);
   const bankCsv = useMemo(() => mergeParsedFiles(bankFiles, 'bank'), [bankFiles]);
+
+  const scaleAssessment = useMemo(
+    () => assessDatasetScale(orderFiles, payoutFiles, bankFiles),
+    [orderFiles, payoutFiles, bankFiles]
+  );
 
   // Restore session & saved recipes from IndexedDB on mount
   useEffect(() => {
@@ -173,13 +210,29 @@ export default function App() {
     };
   }, [restoreRetryNonce]);
 
-  // Persist large session to IndexedDB (never localStorage)
+  // Persist session to IndexedDB (skipping raw row serialization above safe row threshold)
   useEffect(() => {
     if (!isRestored) return;
     if (orderFiles.length === 0 && payoutFiles.length === 0 && bankFiles.length === 0) {
       return;
     }
+    if (scaleAssessment.skipIndexedDbSession) {
+      return;
+    }
+    let cancelled = false;
     const persistSessionNow = async () => {
+      setProgress((prev) =>
+        prev && prev.active && prev.stage !== 'save'
+          ? prev
+          : {
+              active: true,
+              stage: 'save',
+              label: 'กำลังบันทึก Session ลง IndexedDB...',
+              detail: 'จัดเก็บไฟล์และคอลัมน์ในเบราว์เซอร์ของคุณ',
+              percent: 80,
+              cancellable: false,
+            }
+      );
       const res = await saveSessionWithResult({
         orderFiles,
         payoutFiles,
@@ -189,6 +242,9 @@ export default function App() {
         activeRecipeId,
         mappingConfirmed,
       });
+      if (!cancelled) {
+        setProgress((prev) => (prev?.stage === 'save' ? null : prev));
+      }
       if (!res.ok && !res.unavailable) {
         console.error('[App] IndexedDB persist error:', res.error);
         lastFailedPersistRef.current = persistSessionNow;
@@ -206,7 +262,10 @@ export default function App() {
     const timer = window.setTimeout(() => {
       void persistSessionNow();
     }, 250);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     isRestored,
     orderFiles,
@@ -216,6 +275,7 @@ export default function App() {
     toleranceSatang,
     activeRecipeId,
     mappingConfirmed,
+    scaleAssessment.skipIndexedDbSession,
   ]);
 
   const activeRecipe = useMemo(
@@ -265,6 +325,15 @@ export default function App() {
     const sideLabel =
       side === 'order' ? 'Order' : side === 'payout' ? 'Payout' : 'Bank Statement';
 
+    setProgress({
+      active: true,
+      stage: 'merge',
+      label: `กำลังรวมไฟล์ฝั่ง ${sideLabel}...`,
+      detail: `รวมโครงสร้างคอลัมน์จาก ${parsedFiles.length} ไฟล์`,
+      percent: 90,
+      cancellable: false,
+    });
+
     if (side === 'order') {
       const nextOrder = [...orderFiles, ...parsedFiles];
       setOrderFiles(nextOrder);
@@ -278,6 +347,8 @@ export default function App() {
       setBankFiles(nextBank);
       recomputeMappingForFiles(orderFiles, payoutFiles, nextBank);
     }
+
+    setProgress((prev) => (prev?.stage === 'merge' ? null : prev));
 
     const brokenFiles = parsedFiles.filter((f) => Boolean(f.fatalError));
     if (brokenFiles.length > 0) {
@@ -296,27 +367,98 @@ export default function App() {
     }
   };
 
+  const handleCancelActiveRequest = () => {
+    activeAbortControllerRef.current?.abort();
+    activeAbortControllerRef.current = null;
+    cancelActiveWorkerRequests('ผู้ใช้ยกเลิกคำสั่งประมวลผลแล้ว');
+    coordinatorRef.current?.invalidate(false, true);
+    setIsLoadingOrder(false);
+    setIsLoadingPayout(false);
+    setIsLoadingBank(false);
+    setIsPreviewWorking(false);
+    setIsReconciling(false);
+    setProgress(null);
+    setMappingConfirmed(false);
+    setCancelNotice('ยกเลิกคำสั่งที่กำลังทำงานอยู่แล้ว');
+  };
+
   const handleAddFiles = async (
     files: File[],
     side: 'order' | 'payout' | 'bank'
   ) => {
+    if (isAnyJobBusy) return;
+
     const sideLabel =
       side === 'order' ? 'Order' : side === 'payout' ? 'Payout' : 'Bank Statement';
     const fileLabel = files.map((f) => f.name).join(', ');
 
     setAppError(null);
+    setCancelNotice(null);
+
+    const existingDescriptors = [...orderFiles, ...payoutFiles, ...bankFiles].map((f) => ({
+      name: f.fileName,
+      size: f.fileSize,
+    }));
+    const sizeGuard = validateFilesBeforeRead(
+      files.map((f) => ({ name: f.name, size: f.size })),
+      existingDescriptors
+    );
+    if (!sizeGuard.ok) {
+      setAppError({
+        stage: 'guard',
+        message: [sizeGuard.errorMessage, sizeGuard.recommendation]
+          .filter(Boolean)
+          .join(' '),
+        retryable: false,
+        relatedTarget: `ไฟล์ฝั่ง ${sideLabel}${fileLabel ? `: ${fileLabel}` : ''}`,
+        technicalDetail: `Total candidate size: ${sizeGuard.totalCandidateBytes} bytes`,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+
     if (side === 'order') setIsLoadingOrder(true);
     if (side === 'payout') setIsLoadingPayout(true);
     if (side === 'bank') setIsLoadingBank(true);
 
     try {
-      const scannedItems = await scanFilesInWorker(files, side);
+      setProgress({
+        active: true,
+        stage: 'read',
+        label: `กำลังอ่านไฟล์ฝั่ง ${sideLabel}...`,
+        detail: fileLabel,
+        percent: 15,
+        cancellable: true,
+      });
+
+      const scannedItems = await scanFilesInWorker(files, side, {
+        signal: controller.signal,
+        existingSessionFiles: existingDescriptors,
+        onProgress: (ev) => {
+          setProgress({
+            active: true,
+            stage: ev.stage,
+            label:
+              ev.stage === 'read'
+                ? `กำลังอ่านไฟล์ฝั่ง ${sideLabel}...`
+                : `กำลังสแกนและ Parse ไฟล์ฝั่ง ${sideLabel}...`,
+            detail: ev.detail,
+            percent: ev.percent,
+            cancellable: true,
+          });
+        },
+      });
       lastFailedParseRef.current = null;
 
       const autoConfirmedFiles: ParsedCsv[] = [];
       const toQueue: PendingFileImport[] = [];
 
       for (const item of scannedItems) {
+        if (controller.signal.aborted) {
+          throw new WorkerCancelledError();
+        }
         const recipeMatch = resolveRecipeConfirmedSheet(item.scanResult, activeRecipe);
         if (recipeMatch.autoConfirm && recipeMatch.sheetName) {
           const parsed = await parseSelectedSheetInWorker(
@@ -325,7 +467,20 @@ export default function App() {
             item.fileSize,
             side,
             recipeMatch.sheetName,
-            recipeMatch.headerRowIndex
+            recipeMatch.headerRowIndex,
+            {
+              signal: controller.signal,
+              onProgress: (ev) => {
+                setProgress({
+                  active: true,
+                  stage: ev.stage,
+                  label: `กำลังแยกข้อมูลไฟล์ฝั่ง ${sideLabel}...`,
+                  detail: ev.detail,
+                  percent: ev.percent,
+                  cancellable: true,
+                });
+              },
+            }
           );
           autoConfirmedFiles.push(parsed);
         } else {
@@ -342,23 +497,35 @@ export default function App() {
         setPendingImports((prev) => [...prev, ...toQueue]);
       }
     } catch (err) {
-      coordinatorRef.current?.invalidate();
-      lastFailedParseRef.current = { files, side };
-      const detail =
-        err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
-          ? err.detail
-          : err instanceof Error
-            ? `${err.name}: ${err.message}`
-            : String(err);
-      console.error('[App] Scan worker failure:', detail);
-      setAppError({
-        stage: 'parse',
-        message: `เกิดข้อผิดพลาดขณะสแกนไฟล์ฝั่ง ${sideLabel}${fileLabel ? ` (${fileLabel})` : ''}: ${err instanceof Error && err.message ? err.message : 'ไม่สามารถอ่านไฟล์ได้'}`,
-        retryable: true,
-        relatedTarget: `ไฟล์ฝั่ง ${sideLabel}${fileLabel ? `: ${fileLabel}` : ''}`,
-        technicalDetail: detail,
-      });
+      if (err instanceof WorkerCancelledError) {
+        setCancelNotice(`ยกเลิกการนำเข้าไฟล์ฝั่ง ${sideLabel} แล้ว`);
+      } else {
+        coordinatorRef.current?.invalidate();
+        lastFailedParseRef.current = { files, side };
+        const detail =
+          err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
+            ? err.detail
+            : err instanceof Error
+              ? `${err.name}: ${err.message}`
+              : String(err);
+        console.error('[App] Scan worker failure:', detail);
+        setAppError({
+          stage: 'parse',
+          message: `เกิดข้อผิดพลาดขณะสแกนไฟล์ฝั่ง ${sideLabel}${fileLabel ? ` (${fileLabel})` : ''}: ${err instanceof Error && err.message ? err.message : 'ไม่สามารถอ่านไฟล์ได้'}`,
+          retryable: true,
+          relatedTarget: `ไฟล์ฝั่ง ${sideLabel}${fileLabel ? `: ${fileLabel}` : ''}`,
+          technicalDetail: detail,
+        });
+      }
     } finally {
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
+      setProgress((prev) =>
+        prev && (prev.stage === 'read' || prev.stage === 'parse' || prev.stage === 'merge')
+          ? null
+          : prev
+      );
       if (side === 'order') setIsLoadingOrder(false);
       if (side === 'payout') setIsLoadingPayout(false);
       if (side === 'bank') setIsLoadingBank(false);
@@ -432,11 +599,24 @@ export default function App() {
     sheetName: string,
     headerRowIndex: number
   ) => {
+    if (isPreviewWorking || isReconciling) return;
     const target = pendingImports.find((item) => item.id === importId);
     if (!target) return;
 
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+
     setAppError(null);
+    setCancelNotice(null);
     setIsPreviewWorking(true);
+    setProgress({
+      active: true,
+      stage: 'parse',
+      label: `กำลังแปลงข้อมูลไฟล์ ${target.scanResult.fileName}...`,
+      detail: sheetName ? `ชีต ${sheetName}` : undefined,
+      percent: 45,
+      cancellable: true,
+    });
     try {
       const parsed = await parseSelectedSheetInWorker(
         target.buffer,
@@ -444,27 +624,50 @@ export default function App() {
         target.scanResult.fileSize,
         target.side,
         target.scanResult.format === 'xlsx' ? sheetName : undefined,
-        headerRowIndex
+        headerRowIndex,
+        {
+          signal: controller.signal,
+          onProgress: (ev) => {
+            setProgress({
+              active: true,
+              stage: ev.stage,
+              label: `กำลังแปลงข้อมูลไฟล์ ${target.scanResult.fileName}...`,
+              detail: ev.detail,
+              percent: ev.percent,
+              cancellable: true,
+            });
+          },
+        }
       );
       setPendingImports((prev) => prev.filter((item) => item.id !== importId));
       commitParsedFilesToSide([parsed], target.side);
     } catch (err) {
-      coordinatorRef.current?.invalidate();
-      const detail =
-        err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
-          ? err.detail
-          : err instanceof Error
-            ? `${err.name}: ${err.message}`
-            : String(err);
-      console.error('[App] Parse selected sheet failure:', detail);
-      setAppError({
-        stage: 'parse',
-        message: `ไม่สามารถนำเข้าไฟล์ ${target.scanResult.fileName}${sheetName ? ` (ชีต ${sheetName})` : ''} ได้: ${err instanceof Error && err.message ? err.message : 'เกิดข้อผิดพลาด'}`,
-        retryable: false,
-        relatedTarget: `ไฟล์: ${target.scanResult.fileName}`,
-        technicalDetail: detail,
-      });
+      if (err instanceof WorkerCancelledError) {
+        setCancelNotice(`ยกเลิกการนำเข้า ${target.scanResult.fileName} แล้ว`);
+      } else {
+        coordinatorRef.current?.invalidate();
+        const detail =
+          err && typeof err === 'object' && 'detail' in err && typeof err.detail === 'string'
+            ? err.detail
+            : err instanceof Error
+              ? `${err.name}: ${err.message}`
+              : String(err);
+        console.error('[App] Parse selected sheet failure:', detail);
+        setAppError({
+          stage: 'parse',
+          message: `ไม่สามารถนำเข้าไฟล์ ${target.scanResult.fileName}${sheetName ? ` (ชีต ${sheetName})` : ''} ได้: ${err instanceof Error && err.message ? err.message : 'เกิดข้อผิดพลาด'}`,
+          retryable: false,
+          relatedTarget: `ไฟล์: ${target.scanResult.fileName}`,
+          technicalDetail: detail,
+        });
+      }
     } finally {
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
+      setProgress((prev) =>
+        prev && (prev.stage === 'parse' || prev.stage === 'merge') ? null : prev
+      );
       setIsPreviewWorking(false);
     }
   };
@@ -511,7 +714,9 @@ export default function App() {
   };
 
   const handleLoadDemo = () => {
+    if (isAnyJobBusy) return;
     setAppError(null);
+    setCancelNotice(null);
     const demoOrder = parseCsvText(
       DEMO_ORDER_CSV,
       DEMO_ORDER_FILENAME,
@@ -542,6 +747,9 @@ export default function App() {
   };
 
   const handleResetAll = () => {
+    activeAbortControllerRef.current?.abort();
+    activeAbortControllerRef.current = null;
+    cancelActiveWorkerRequests();
     coordinatorRef.current?.invalidate(true);
     setOrderFiles([]);
     setPayoutFiles([]);
@@ -554,6 +762,8 @@ export default function App() {
     setActiveRecipeId(null);
     setReconcileResult(null);
     setAppError(null);
+    setProgress(null);
+    setCancelNotice(null);
     void clearSessionWithResult().then((res) => {
       if (!res.ok && !res.unavailable) {
         console.error('[App] Failed to clear IndexedDB session:', res.error);
@@ -566,6 +776,24 @@ export default function App() {
         });
       }
     });
+  };
+
+  const handleClearAllIndexedDb = async () => {
+    handleResetAll();
+    const res = await clearAllLocalDataWithResult();
+    if (!res.ok && !res.unavailable) {
+      setAppError({
+        stage: 'persist',
+        message: 'ไม่สามารถลบข้อมูล Session และ Recipe ทั้งหมดออกจาก IndexedDB ได้',
+        retryable: false,
+        relatedTarget: 'ขั้นตอน: ลบข้อมูลทั้งหมดใน IndexedDB',
+        technicalDetail: res.error,
+      });
+      return;
+    }
+    setRecipes([]);
+    setActiveRecipeId(null);
+    setCancelNotice('ลบ Session และ Mapping Recipes ทั้งหมดออกจาก IndexedDB บนเบราว์เซอร์แล้ว');
   };
 
   const handleSaveRecipe = async (name: string) => {
@@ -722,12 +950,15 @@ export default function App() {
   };
 
   const handleConfirmMapping = () => {
-    if (!dryRunReport?.canReconcile) return;
+    if (isAnyJobBusy || !dryRunReport?.canReconcile || scaleAssessment.level === 'blocked') {
+      return;
+    }
     setAppError(null);
+    setCancelNotice(null);
     setMappingConfirmed(true);
   };
 
-  // Run reconciliation inside Web Worker ONLY after Dry-Run passes AND user confirms mapping
+  // Run reconciliation inside Web Worker ONLY after Dry-Run passes, scale guard passes, AND user confirms mapping
   useEffect(() => {
     if (
       !bothValid ||
@@ -735,11 +966,15 @@ export default function App() {
       !payoutCsv ||
       hasBankFatalError ||
       !mappingConfirmed ||
-      !dryRunReport?.canReconcile
+      !dryRunReport?.canReconcile ||
+      scaleAssessment.level === 'blocked'
     ) {
       coordinatorRef.current?.invalidate();
       return;
     }
+
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
 
     const fileNames = [
       ...orderFiles.map((f) => f.fileName),
@@ -750,15 +985,57 @@ export default function App() {
       .slice(0, 4)
       .join(', ');
 
-    void coordinatorRef.current?.run(
-      () => reconcileInWorker(orderCsv, payoutCsv, mapping, toleranceSatang, bankCsv),
-      fileNames ? `ไฟล์: ${fileNames}` : 'ขั้นตอน: ประมวลผลกระทบยอด (Web Worker)'
-    );
+    setProgress({
+      active: true,
+      stage: 'reconcile',
+      label: 'กำลังกระทบยอดใน Web Worker...',
+      detail: `${scaleAssessment.totalRows.toLocaleString('th-TH')} แถว`,
+      percent: 20,
+      cancellable: true,
+    });
+
+    void coordinatorRef.current
+      ?.run(
+        () =>
+          reconcileInWorker(
+            orderCsv,
+            payoutCsv,
+            mapping,
+            toleranceSatang,
+            bankCsv,
+            {
+              signal: controller.signal,
+              onProgress: (ev) => {
+                setProgress({
+                  active: true,
+                  stage: ev.stage,
+                  label: 'กำลังกระทบยอดใน Web Worker...',
+                  detail: ev.detail,
+                  percent: ev.percent,
+                  cancellable: true,
+                });
+              },
+            }
+          ),
+        fileNames ? `ไฟล์: ${fileNames}` : 'ขั้นตอน: ประมวลผลกระทบยอด (Web Worker)'
+      )
+      .finally(() => {
+        if (activeAbortControllerRef.current === controller) {
+          activeAbortControllerRef.current = null;
+        }
+        setProgress((prev) => (prev?.stage === 'reconcile' ? null : prev));
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, [
     bothValid,
     hasBankFatalError,
     mappingConfirmed,
     dryRunReport?.canReconcile,
+    scaleAssessment.level,
+    scaleAssessment.totalRows,
     orderCsv,
     payoutCsv,
     bankCsv,
@@ -838,8 +1115,9 @@ export default function App() {
           <div className="flex items-center shrink-0">
             <button
               type="button"
+              disabled={isAnyJobBusy}
               onClick={handleLoadDemo}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
               <Database className="h-3.5 w-3.5" aria-hidden="true" />
               <span>โหลดข้อมูลตัวอย่าง (Demo Dataset)</span>
@@ -858,32 +1136,167 @@ export default function App() {
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 sm:text-sm">
               <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
                 <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>ประมวลผล 100% บนเครื่อง (Web Worker + IndexedDB)</span>
+                <span>
+                  ประมวลผลไฟล์ใน browser ระหว่างใช้งาน ข้อมูลที่อัปโหลดจะไม่ถูกส่งไป server โดย flow ปัจจุบัน
+                </span>
               </span>
               <span aria-hidden="true">·</span>
               <span>รองรับหลายไฟล์ .csv / .xlsx จาก Shopee, TikTok Shop, Lazada</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {isReconciling && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                <span>กำลังกระทบยอดใน Web Worker...</span>
-              </span>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
             {(orderFiles.length > 0 || payoutFiles.length > 0 || bankFiles.length > 0) && (
               <button
                 type="button"
                 onClick={handleResetAll}
-                className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap sm:self-auto"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>ล้างข้อมูลทั้งหมด</span>
+                <span>ล้าง Session ปัจจุบัน</span>
+              </button>
+            )}
+            {(orderFiles.length > 0 ||
+              payoutFiles.length > 0 ||
+              bankFiles.length > 0 ||
+              recipes.length > 0) && (
+              <button
+                type="button"
+                onClick={() => void handleClearAllIndexedDb()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap"
+                title="ลบข้อมูล Session และ Mapping Recipes ทั้งหมดออกจาก IndexedDB"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>ลบข้อมูล IndexedDB ทั้งหมด</span>
               </button>
             )}
           </div>
         </div>
+
+        {/* Stage Progress Strip + Cancel Request */}
+        {progress && progress.active && (
+          <section
+            aria-live="polite"
+            data-testid="processing-progress-banner"
+            className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-slate-900"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-blue-950">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-blue-700" aria-hidden="true" />
+                  <span>{progress.label}</span>
+                  {typeof progress.percent === 'number' && (
+                    <span className="font-mono-tabular text-xs font-medium text-blue-800">
+                      ({progress.percent}%)
+                    </span>
+                  )}
+                </div>
+                {progress.detail && (
+                  <p className="truncate text-xs text-blue-900">{progress.detail}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-medium">
+                  {(
+                    [
+                      { key: 'parse', text: '1. Parse' },
+                      { key: 'merge', text: '2. Merge' },
+                      { key: 'reconcile', text: '3. Reconcile' },
+                      { key: 'save', text: '4. Save IndexedDB' },
+                    ] as const
+                  ).map((step) => {
+                    const isCurrent =
+                      progress.stage === step.key ||
+                      (progress.stage === 'read' && step.key === 'parse');
+                    return (
+                      <span
+                        key={step.key}
+                        className={`rounded px-2 py-0.5 ${
+                          isCurrent
+                            ? 'bg-blue-700 text-white'
+                            : 'bg-white/80 text-slate-600 border border-slate-200'
+                        }`}
+                      >
+                        {step.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {progress.cancellable && (
+                <button
+                  type="button"
+                  onClick={handleCancelActiveRequest}
+                  data-testid="cancel-request-button"
+                  className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap sm:self-auto"
+                >
+                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>ยกเลิกคำสั่ง</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* Cancel / Storage Info Notice */}
+        {cancelNotice && (
+          <div
+            role="status"
+            data-testid="cancel-notice-banner"
+            className="flex items-center justify-between gap-3 rounded-xl border border-slate-300 bg-white px-4 py-3 text-xs text-slate-800"
+          >
+            <span>{cancelNotice}</span>
+            <button
+              type="button"
+              onClick={() => setCancelNotice(null)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-900"
+            >
+              ปิด
+            </button>
+          </div>
+        )}
+
+        {/* Scale Threshold Warning / Hard Block Banner */}
+        {scaleAssessment.level === 'warning' && (
+          <div
+            role="status"
+            data-testid="scale-warning-banner"
+            className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="font-semibold text-amber-900">
+                  แจ้งเตือนปริมาณข้อมูลสูง ({scaleAssessment.totalRows.toLocaleString('th-TH')} แถว)
+                </p>
+                <p>{scaleAssessment.message}</p>
+                {scaleAssessment.recommendation && (
+                  <p className="font-medium text-amber-900">{scaleAssessment.recommendation}</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {scaleAssessment.level === 'blocked' && (
+          <div
+            role="alert"
+            data-testid="scale-blocked-banner"
+            className="rounded-xl border border-red-300 bg-red-50 p-4 text-xs text-red-950"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-red-900">
+                  ข้อมูลเกินขีดจำกัดที่ปลอดภัย ({scaleAssessment.totalRows.toLocaleString('th-TH')} แถว)
+                </p>
+                <p>{scaleAssessment.message}</p>
+                {scaleAssessment.recommendation && (
+                  <p className="font-semibold text-red-900">{scaleAssessment.recommendation}</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Fatal / Operation Error Banner (separate from non-fatal data warnings) */}
         {appError && (
@@ -904,6 +1317,7 @@ export default function App() {
               files={orderFiles}
               mergedCsv={orderCsv}
               isLoading={isLoadingOrder}
+              disabled={isAnyJobBusy && !isLoadingOrder}
               onFilesAdded={(f) => void handleAddFiles(f, 'order')}
               onRemoveFile={(idx) => handleRemoveFile('order', idx)}
               onClearAll={() => handleClearSide('order')}
@@ -916,6 +1330,7 @@ export default function App() {
               files={payoutFiles}
               mergedCsv={payoutCsv}
               isLoading={isLoadingPayout}
+              disabled={isAnyJobBusy && !isLoadingPayout}
               onFilesAdded={(f) => void handleAddFiles(f, 'payout')}
               onRemoveFile={(idx) => handleRemoveFile('payout', idx)}
               onClearAll={() => handleClearSide('payout')}
@@ -928,6 +1343,7 @@ export default function App() {
               files={bankFiles}
               mergedCsv={bankCsv}
               isLoading={isLoadingBank}
+              disabled={isAnyJobBusy && !isLoadingBank}
               onFilesAdded={(f) => void handleAddFiles(f, 'bank')}
               onRemoveFile={(idx) => handleRemoveFile('bank', idx)}
               onClearAll={() => handleClearSide('bank')}
@@ -943,14 +1359,15 @@ export default function App() {
                 ? 'อัปโหลดไฟล์ Order และ Payout ให้ครบทั้ง 2 ฝั่งเพื่อเริ่มกระทบยอด'
                 : 'เริ่มต้นด้วยการอัปโหลดไฟล์ Order และ Payout (.csv หรือ .xlsx)'}
             </h2>
-            <p className="mx-auto mt-1.5 max-w-xl text-sm text-slate-500">
-              รองรับการอัปโหลดหลายไฟล์พร้อมกัน, บันทึก Mapping Recipe ใช้ซ้ำทุกเดือน, ประมวลผลใน Web Worker ไม่ค้างแม้ไฟล์หลายหมื่นแถว และเก็บ Session ไว้ใน IndexedDB บนเครื่องคุณ
+            <p className="mx-auto mt-1.5 max-w-2xl text-sm text-slate-500">
+              รองรับการอัปโหลดหลายไฟล์พร้อมกัน, บันทึก Mapping Recipe ใช้ซ้ำทุกเดือน, ประมวลผลใน Web Worker และเก็บ Session ใน IndexedDB บนเครื่อง (แนะนำไม่เกิน ~50,000 แถวรวมต่อรอบ และยังไม่มี PWA offline cache — การรีโหลดหน้าเว็บต้องใช้อินเทอร์เน็ต)
             </p>
             <div className="mt-5">
               <button
                 type="button"
+                disabled={isAnyJobBusy}
                 onClick={handleLoadDemo}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
               >
                 <Database className="h-4 w-4 text-blue-700" aria-hidden="true" />
                 <span>โหลดข้อมูลตัวอย่าง (Demo Dataset)</span>
@@ -974,6 +1391,8 @@ export default function App() {
             dryRunReport={dryRunReport}
             mappingConfirmed={mappingConfirmed}
             isReconciling={isReconciling}
+            isBusy={isAnyJobBusy}
+            scaleBlocked={scaleAssessment.level === 'blocked'}
             onConfirmMapping={handleConfirmMapping}
             onChangeMapping={handleChangeMapping}
             onChangeTolerance={handleChangeTolerance}
@@ -989,6 +1408,7 @@ export default function App() {
           !hasBankFatalError &&
           mappingConfirmed &&
           dryRunReport?.canReconcile &&
+          scaleAssessment.level !== 'blocked' &&
           reconcileResult &&
           hasRequiredMapping && (
           <>
@@ -1022,7 +1442,7 @@ export default function App() {
 
       <footer className="mt-10 border-t border-slate-200 bg-white">
         <div className="mx-auto max-w-7xl px-4 py-4 text-xs text-slate-500 sm:px-6 lg:px-8">
-          PGR Order-to-Payout Reconciliation · ทำงานแบบ Local-First 100% (Web Worker + IndexedDB) ข้อมูลยอดขายของคุณไม่ออกจากอุปกรณ์
+          PGR Order-to-Payout Reconciliation · ประมวลผลไฟล์ใน browser ระหว่างใช้งาน ข้อมูลที่อัปโหลดจะไม่ถูกส่งไป server โดย flow ปัจจุบัน (Web Worker + IndexedDB · ยังไม่มี PWA offline cache)
         </div>
       </footer>
 

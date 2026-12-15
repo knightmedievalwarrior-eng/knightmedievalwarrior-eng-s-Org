@@ -19,6 +19,7 @@ interface FileDropZoneProps {
   files: ParsedCsv[];
   mergedCsv: ParsedCsv | null;
   isLoading: boolean;
+  disabled?: boolean;
   onFilesAdded: (files: File[]) => void;
   onRemoveFile: (index: number) => void;
   onClearAll: () => void;
@@ -37,6 +38,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
   files,
   mergedCsv,
   isLoading,
+  disabled = false,
   onFilesAdded,
   onRemoveFile,
   onClearAll,
@@ -46,11 +48,13 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
   const [showMergeDetails, setShowMergeDetails] = useState(false);
 
   const inputId = `csv-xlsx-upload-${side}`;
+  const interactionDisabled = isLoading || disabled;
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
+    if (interactionDisabled) return;
     const dropped = Array.from(e.dataTransfer.files ?? []);
     if (dropped.length > 0) {
       onFilesAdded(dropped);
@@ -60,6 +64,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    if (interactionDisabled) return;
     if (!isDragging) setIsDragging(true);
   };
 
@@ -70,6 +75,10 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (interactionDisabled) {
+      e.target.value = '';
+      return;
+    }
     const selected = Array.from(e.target.files ?? []);
     if (selected.length > 0) {
       onFilesAdded(selected);
@@ -101,6 +110,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
         id={inputId}
         type="file"
         multiple
+        disabled={interactionDisabled}
         accept=".csv,.xlsx,.xls,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
         onChange={handleFileChange}
         className="sr-only"
@@ -115,8 +125,9 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
         {files.length > 0 && (
           <button
             type="button"
+            disabled={interactionDisabled}
             onClick={onClearAll}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
             aria-label={`ล้างไฟล์${title}`}
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -129,18 +140,24 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
         <div className="mt-4">
           <label
             htmlFor={inputId}
-            className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50/60 px-4 py-6 text-center transition-colors hover:border-blue-500 hover:bg-blue-50/30"
+            className={`flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50/60 px-4 py-6 text-center transition-colors ${
+              interactionDisabled
+                ? 'cursor-not-allowed opacity-60'
+                : 'cursor-pointer hover:border-blue-500 hover:bg-blue-50/30'
+            }`}
           >
             <Upload className="h-5 w-5 text-slate-500" aria-hidden="true" />
             <span className="mt-2 text-sm font-medium text-slate-800">
               {isLoading
                 ? 'กำลังประมวลผลไฟล์ใน Web Worker...'
-                : 'คลิกเพื่อเลือกหลายไฟล์ (.csv / .xlsx) หรือลากมาวาง'}
+                : disabled
+                  ? 'รอให้คำสั่งปัจจุบันเสร็จสิ้นก่อน...'
+                  : 'คลิกเพื่อเลือกหลายไฟล์ (.csv / .xlsx) หรือลากมาวาง'}
             </span>
             <span className="mt-1 text-xs text-slate-500">
               {side === 'bank'
-                ? 'รองรับไฟล์ Statement ธนาคาร (.csv, .xlsx) เพื่อจับคู่ยอด Settlement'
-                : 'รองรับหลายไฟล์พร้อมกันจาก Shopee, TikTok Shop, Lazada (.csv, .xlsx)'}
+                ? 'รองรับไฟล์ Statement ธนาคาร (.csv ≤ 20 MB, .xlsx ≤ 10 MB)'
+                : 'รองรับ Shopee, TikTok Shop, Lazada (.csv ≤ 20 MB, .xlsx ≤ 10 MB ต่อไฟล์)'}
             </span>
           </label>
         </div>
@@ -195,8 +212,9 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
 
                 <button
                   type="button"
+                  disabled={interactionDisabled}
                   onClick={() => onRemoveFile(idx)}
-                  className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-red-700"
+                  className="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-red-700 disabled:opacity-40"
                   aria-label={`ลบไฟล์ ${f.fileName}`}
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -220,7 +238,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
             <button
               type="button"
               onClick={() => inputRef.current?.click()}
-              disabled={isLoading}
+              disabled={interactionDisabled}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />

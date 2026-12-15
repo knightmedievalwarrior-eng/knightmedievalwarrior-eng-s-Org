@@ -239,6 +239,47 @@ export async function clearSessionFromIndexedDb(): Promise<void> {
   await clearSessionWithResult();
 }
 
+export async function clearAllLocalDataWithResult(): Promise<StorageResult<void>> {
+  const { db, error, unavailable } = await openDbWithStatus();
+  if (!db) return { ok: false, error, unavailable };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StorageResult<void>) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(res);
+    };
+
+    try {
+      const tx = db.transaction([STORE_SESSIONS, STORE_RECIPES], 'readwrite');
+      tx.objectStore(STORE_SESSIONS).clear();
+      tx.objectStore(STORE_RECIPES).clear();
+      tx.oncomplete = () => finish({ ok: true });
+      tx.onerror = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'ลบข้อมูลทั้งหมดใน IndexedDB ไม่สำเร็จ'),
+        });
+      tx.onabort = () =>
+        finish({
+          ok: false,
+          error: formatIdbError(tx.error, 'การลบข้อมูลทั้งหมดใน IndexedDB ถูกยกเลิก'),
+        });
+    } catch (err) {
+      finish({
+        ok: false,
+        error: formatIdbError(err, 'เกิดข้อผิดพลาดขณะลบข้อมูลใน IndexedDB'),
+      });
+    }
+  });
+}
+
 export async function listRecipesWithResult(): Promise<
   StorageResult<MappingRecipe[]>
 > {

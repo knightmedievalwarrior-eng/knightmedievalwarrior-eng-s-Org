@@ -1,6 +1,13 @@
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { serialize } from 'node:v8';
-import os from 'node:os';
+import {
+  SHOPEE_GOLDEN_FIXTURE,
+  TIKTOK_GOLDEN_FIXTURE,
+  LAZADA_GOLDEN_FIXTURE,
+} from '../src/data/goldenFixtures';
+import type { ParsedCsv } from '../src/types/reconciliation';
 import {
   decodeCsvBuffer,
   mergeParsedFiles,
@@ -11,9 +18,11 @@ import {
   reconcileData,
   runDryRunValidation,
 } from '../src/utils/reconcileEngine';
-import type { ParsedCsv } from '../src/types/reconciliation';
+
+type DatasetKind = 'synthetic' | 'anonymized';
 
 interface BenchmarkRow {
+  dataset: DatasetKind;
   rowsPerSide: number;
   totalInputRows: number;
   rawCsvMb: number;
@@ -22,19 +31,22 @@ interface BenchmarkRow {
   mergeMs: number;
   dryRunMs: number;
   reconcileMs: number;
-  structuredCloneSessionMs: number;
-  sessionSerializeMb: number;
-  resultSerializeMb: number;
+  saveIdbSimMs: number;
+  sessionSizeMb: number;
+  resultSizeMb: number;
   heapDeltaMb: number;
   rssMb: number;
   status: string;
 }
 
-function generateSyntheticMarketplaceBuffers(rowsPerSide: number): {
-  orderPart1Buf: ArrayBuffer;
-  orderPart2Buf: ArrayBuffer;
-  payoutBuf: ArrayBuffer;
-  bankBuf: ArrayBuffer;
+function bytesToMb(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 100) / 100;
+}
+
+function generateSyntheticBuffers(rowsPerSide: number): {
+  orderBuffers: Array<{ name: string; buf: ArrayBuffer }>;
+  payoutBuffers: Array<{ name: string; buf: ArrayBuffer }>;
+  bankBuffers: Array<{ name: string; buf: ArrayBuffer }>;
   totalBytes: number;
 } {
   const half = Math.floor(rowsPerSide / 2);
@@ -59,7 +71,7 @@ function generateSyntheticMarketplaceBuffers(rowsPerSide: number): {
     const day = String(((i - 1) % 28) + 1).padStart(2, '0');
     const orderDate = `2026-12-${day}`;
     const payoutDate = `2026-12-${String(Math.min(28, Number(day) + 2)).padStart(2, '0')}`;
-    const amountBaht = 250 + (i % 20) * 50; // 250 .. 1200
+    const amountBaht = 250 + (i % 20) * 50;
 
     if (i <= half) {
       order1Lines.push(
@@ -71,7 +83,6 @@ function generateSyntheticMarketplaceBuffers(rowsPerSide: number): {
       );
     }
 
-    // 92% paid (some with fees), 5% unpaid (missing payout), 3% mismatch/partial refund
     const mod = i % 100;
     if (mod < 95) {
       const stlId = `STL-202612-${String(Math.ceil(i / batchSize)).padStart(4, '0')}`;
@@ -106,84 +117,200 @@ function generateSyntheticMarketplaceBuffers(rowsPerSide: number): {
   const b = encoder.encode(bankLines.join('\n')).buffer;
 
   return {
-    orderPart1Buf: o1,
-    orderPart2Buf: o2,
-    payoutBuf: p,
-    bankBuf: b,
+    orderBuffers: [
+      { name: `synthetic_orders_part1_${rowsPerSide}.csv`, buf: o1 },
+      { name: `synthetic_orders_part2_${rowsPerSide}.csv`, buf: o2 },
+    ],
+    payoutBuffers: [{ name: `synthetic_payouts_${rowsPerSide}.csv`, buf: p }],
+    bankBuffers: [{ name: `synthetic_bank_${rowsPerSide}.csv`, buf: b }],
     totalBytes: o1.byteLength + o2.byteLength + p.byteLength + b.byteLength,
   };
 }
 
-function bytesToMb(bytes: number): number {
-  return Math.round((bytes / (1024 * 1024)) * 100) / 100;
+/**
+ * Expands the anonymized golden Seller Center schemas (Shopee + TikTok + Lazada)
+ * while preserving exact real-world header names, Thai/EN labels, multi-SKU rows,
+ * partial refunds, and settlement batches.
+ */
+function generateAnonymizedBuffers(rowsPerSide: number): {
+  orderBuffers: Array<{ name: string; buf: ArrayBuffer }>;
+  payoutBuffers: Array<{ name: string; buf: ArrayBuffer }>;
+  bankBuffers: Array<{ name: string; buf: ArrayBuffer }>;
+  totalBytes: number;
+} {
+  const shopeeOrderHeader = SHOPEE_GOLDEN_FIXTURE.orderCsv
+    .split('\n')[0]
+    .replace(/^\uFEFF/, '');
+  const tiktokOrderHeader = TIKTOK_GOLDEN_FIXTURE.orderCsv.split('\n')[0];
+  const lazadaOrderHeader = LAZADA_GOLDEN_FIXTURE.orderCsv.split('\n')[0];
+
+  const shopeePayoutHeader = SHOPEE_GOLDEN_FIXTURE.payoutCsv
+    .split('\n')[0]
+    .replace(/^\uFEFF/, '');
+  const tiktokPayoutHeader = TIKTOK_GOLDEN_FIXTURE.payoutCsv.split('\n')[0];
+  const lazadaPayoutHeader = LAZADA_GOLDEN_FIXTURE.payoutCsv.split('\n')[0];
+
+  const shopeeOrders: string[] = [`\uFEFF${shopeeOrderHeader}`];
+  const tiktokOrders: string[] = [tiktokOrderHeader];
+  const lazadaOrders: string[] = [lazadaOrderHeader];
+
+  const shopeePayouts: string[] = [`\uFEFF${shopeePayoutHeader}`];
+  const tiktokPayouts: string[] = [tiktokPayoutHeader];
+  const lazadaPayouts: string[] = [lazadaPayoutHeader];
+
+  const bankLines: string[] = ['Date,Reference,Credit'];
+  const settlementTotals = new Map<string, { date: string; satang: number }>();
+
+  for (let i = 1; i <= rowsPerSide; i++) {
+    const mod3 = i % 3;
+    const day = String(((i - 1) % 28) + 1).padStart(2, '0');
+    const payoutDay = String(Math.min(28, Number(day) + 3)).padStart(2, '0');
+    const amount = 390 + (i % 15) * 60;
+    const batch = String(Math.ceil(i / 500)).padStart(4, '0');
+    const hasPartialRefund = i % 25 === 0;
+    const isPending = i % 33 === 0;
+
+    if (mod3 === 0) {
+      const id = `2612${String(i).padStart(6, '0')}SHP`;
+      shopeeOrders.push(
+        `${id},Completed,2026-12-${day} 10:20,SKU-SERUM-${i % 40},Face Serum Anonymized,1,${amount.toFixed(2)}`
+      );
+      if (!isPending) {
+        const stl = `SHP-STL-${batch}`;
+        const paid = hasPartialRefund ? amount - 100 : amount;
+        shopeePayouts.push(
+          `${id},${stl},2026-12-${payoutDay},${paid.toFixed(2)},${hasPartialRefund ? 'Partial Refund Deduction' : 'Order Income'}`
+        );
+        const prev = settlementTotals.get(stl) ?? { date: `2026-12-${payoutDay}`, satang: 0 };
+        prev.satang += Math.round(paid * 100);
+        settlementTotals.set(stl, prev);
+      }
+    } else if (mod3 === 1) {
+      const id = `576890123${String(i).padStart(9, '0')}`;
+      tiktokOrders.push(
+        `${id},Completed,2026-12-${day} 12:40:00,TT-SKU-${i % 40},${amount.toFixed(2)},${amount.toFixed(2)}`
+      );
+      if (!isPending) {
+        const stl = `TT-STL-${batch}`;
+        const paid = hasPartialRefund ? amount - 120 : amount;
+        tiktokPayouts.push(
+          `${id},${stl},2026-12-${payoutDay},${paid.toFixed(2)},${hasPartialRefund ? 'Partial Refund' : 'Order'}`
+        );
+        const prev = settlementTotals.get(stl) ?? { date: `2026-12-${payoutDay}`, satang: 0 };
+        prev.satang += Math.round(paid * 100);
+        settlementTotals.set(stl, prev);
+      }
+    } else {
+      const id = `LAZ9088${String(i).padStart(7, '0')}`;
+      lazadaOrders.push(
+        `${id},delivered,2026-12-${day} 11:30:00,LZ-SKU-${i % 40},${amount.toFixed(2)}`
+      );
+      if (!isPending) {
+        const stl = `LAZ-STMT-${batch}`;
+        const paid = hasPartialRefund ? amount - 80 : amount;
+        lazadaPayouts.push(
+          `${id},${stl},2026-12-${payoutDay},${paid.toFixed(2)},${hasPartialRefund ? 'Partial Return Deduction' : 'Item Price Credit'}`
+        );
+        const prev = settlementTotals.get(stl) ?? { date: `2026-12-${payoutDay}`, satang: 0 };
+        prev.satang += Math.round(paid * 100);
+        settlementTotals.set(stl, prev);
+      }
+    }
+  }
+
+  for (const [stl, info] of settlementTotals.entries()) {
+    bankLines.push(`${info.date},MARKETPLACE TRANSFER ${stl},${(info.satang / 100).toFixed(2)}`);
+  }
+
+  const encoder = new TextEncoder();
+  const sO = encoder.encode(shopeeOrders.join('\n')).buffer;
+  const tO = encoder.encode(tiktokOrders.join('\n')).buffer;
+  const lO = encoder.encode(lazadaOrders.join('\n')).buffer;
+  const sP = encoder.encode(shopeePayouts.join('\n')).buffer;
+  const tP = encoder.encode(tiktokPayouts.join('\n')).buffer;
+  const lP = encoder.encode(lazadaPayouts.join('\n')).buffer;
+  const b = encoder.encode(bankLines.join('\n')).buffer;
+
+  return {
+    orderBuffers: [
+      { name: `shopee_orders_anon_${rowsPerSide}.csv`, buf: sO },
+      { name: `tiktok_orders_anon_${rowsPerSide}.csv`, buf: tO },
+      { name: `lazada_orders_anon_${rowsPerSide}.csv`, buf: lO },
+    ],
+    payoutBuffers: [
+      { name: `shopee_payouts_anon_${rowsPerSide}.csv`, buf: sP },
+      { name: `tiktok_payouts_anon_${rowsPerSide}.csv`, buf: tP },
+      { name: `lazada_payouts_anon_${rowsPerSide}.csv`, buf: lP },
+    ],
+    bankBuffers: [{ name: `bank_anon_${rowsPerSide}.csv`, buf: b }],
+    totalBytes:
+      sO.byteLength +
+      tO.byteLength +
+      lO.byteLength +
+      sP.byteLength +
+      tP.byteLength +
+      lP.byteLength +
+      b.byteLength,
+  };
 }
 
-async function runSingleTier(rowsPerSide: number): Promise<BenchmarkRow> {
+async function runSingleTier(
+  dataset: DatasetKind,
+  rowsPerSide: number
+): Promise<BenchmarkRow> {
   if (typeof global.gc === 'function') global.gc();
   const heapStart = process.memoryUsage().heapUsed;
 
-  const { orderPart1Buf, orderPart2Buf, payoutBuf, bankBuf, totalBytes } =
-    generateSyntheticMarketplaceBuffers(rowsPerSide);
+  const generated =
+    dataset === 'synthetic'
+      ? generateSyntheticBuffers(rowsPerSide)
+      : generateAnonymizedBuffers(rowsPerSide);
 
-  // Create real File/Blob wrappers to include Blob -> ArrayBuffer read cost
-  const order1Blob = new Blob([orderPart1Buf], { type: 'text/csv' });
-  const order2Blob = new Blob([orderPart2Buf], { type: 'text/csv' });
-  const payoutBlob = new Blob([payoutBuf], { type: 'text/csv' });
-  const bankBlob = new Blob([bankBuf], { type: 'text/csv' });
+  const makeBlobs = (items: Array<{ name: string; buf: ArrayBuffer }>) =>
+    items.map((item) => ({
+      name: item.name,
+      blob: new Blob([item.buf], { type: 'text/csv' }),
+    }));
+
+  const orderBlobs = makeBlobs(generated.orderBuffers);
+  const payoutBlobs = makeBlobs(generated.payoutBuffers);
+  const bankBlobs = makeBlobs(generated.bankBuffers);
 
   try {
     const tRead0 = performance.now();
-    const [bO1, bO2, bP, bB] = await Promise.all([
-      order1Blob.arrayBuffer(),
-      order2Blob.arrayBuffer(),
-      payoutBlob.arrayBuffer(),
-      bankBlob.arrayBuffer(),
+    const [orderRaw, payoutRaw, bankRaw] = await Promise.all([
+      Promise.all(orderBlobs.map(async (f) => ({ name: f.name, buf: await f.blob.arrayBuffer() }))),
+      Promise.all(payoutBlobs.map(async (f) => ({ name: f.name, buf: await f.blob.arrayBuffer() }))),
+      Promise.all(bankBlobs.map(async (f) => ({ name: f.name, buf: await f.blob.arrayBuffer() }))),
     ]);
     const readFileMs = Math.round(performance.now() - tRead0);
 
     const tParse0 = performance.now();
-    const dO1 = decodeCsvBuffer(bO1);
-    const dO2 = decodeCsvBuffer(bO2);
-    const dP = decodeCsvBuffer(bP);
-    const dB = decodeCsvBuffer(bB);
-    const parsedO1: ParsedCsv = parseCsvText(
-      dO1.text,
-      `orders_shopee_${rowsPerSide}.csv`,
-      bO1.byteLength,
-      'order',
-      undefined,
-      dO1.encoding
-    );
-    const parsedO2: ParsedCsv = parseCsvText(
-      dO2.text,
-      `orders_tiktok_${rowsPerSide}.csv`,
-      bO2.byteLength,
-      'order',
-      undefined,
-      dO2.encoding
-    );
-    const parsedP: ParsedCsv = parseCsvText(
-      dP.text,
-      `payouts_${rowsPerSide}.csv`,
-      bP.byteLength,
-      'payout',
-      undefined,
-      dP.encoding
-    );
-    const parsedB: ParsedCsv = parseCsvText(
-      dB.text,
-      `bank_${rowsPerSide}.csv`,
-      bB.byteLength,
-      'bank',
-      undefined,
-      dB.encoding
-    );
+    const parseSide = (
+      items: Array<{ name: string; buf: ArrayBuffer }>,
+      side: 'order' | 'payout' | 'bank'
+    ): ParsedCsv[] =>
+      items.map((item) => {
+        const decoded = decodeCsvBuffer(item.buf);
+        return parseCsvText(
+          decoded.text,
+          item.name,
+          item.buf.byteLength,
+          side,
+          undefined,
+          decoded.encoding
+        );
+      });
+
+    const parsedOrders = parseSide(orderRaw, 'order');
+    const parsedPayouts = parseSide(payoutRaw, 'payout');
+    const parsedBanks = parseSide(bankRaw, 'bank');
     const parseMs = Math.round(performance.now() - tParse0);
 
     const tMerge0 = performance.now();
-    const mergedOrder = mergeParsedFiles([parsedO1, parsedO2], 'order')!;
-    const mergedPayout = mergeParsedFiles([parsedP], 'payout')!;
-    const mergedBank = mergeParsedFiles([parsedB], 'bank')!;
+    const mergedOrder = mergeParsedFiles(parsedOrders, 'order')!;
+    const mergedPayout = mergeParsedFiles(parsedPayouts, 'payout')!;
+    const mergedBank = mergeParsedFiles(parsedBanks, 'bank')!;
     const mergeMs = Math.round(performance.now() - tMerge0);
 
     const mapping = autoDetectMapping(mergedOrder, mergedPayout, mergedBank);
@@ -204,9 +331,9 @@ async function runSingleTier(rowsPerSide: number): Promise<BenchmarkRow> {
 
     const sessionPayload = {
       id: 'current_session',
-      orderFiles: [parsedO1, parsedO2],
-      payoutFiles: [parsedP],
-      bankFiles: [parsedB],
+      orderFiles: parsedOrders,
+      payoutFiles: parsedPayouts,
+      bankFiles: parsedBanks,
       mapping,
       toleranceSatang: 1,
       activeRecipeId: null,
@@ -214,27 +341,28 @@ async function runSingleTier(rowsPerSide: number): Promise<BenchmarkRow> {
       updatedAt: Date.now(),
     };
 
-    const tClone0 = performance.now();
+    const tSave0 = performance.now();
     structuredClone(sessionPayload);
-    const structuredCloneSessionMs = Math.round(performance.now() - tClone0);
+    const serializedSession = serialize(sessionPayload);
+    const saveIdbSimMs = Math.round(performance.now() - tSave0);
 
-    const sessionSerializeMb = bytesToMb(serialize(sessionPayload).byteLength);
-    const resultSerializeMb = bytesToMb(serialize(result).byteLength);
+    const serializedResult = serialize(result);
     const memNow = process.memoryUsage();
 
     return {
+      dataset,
       rowsPerSide,
       totalInputRows:
         mergedOrder.rows.length + mergedPayout.rows.length + mergedBank.rows.length,
-      rawCsvMb: bytesToMb(totalBytes),
+      rawCsvMb: bytesToMb(generated.totalBytes),
       readFileMs,
       parseMs,
       mergeMs,
       dryRunMs,
       reconcileMs,
-      structuredCloneSessionMs,
-      sessionSerializeMb,
-      resultSerializeMb,
+      saveIdbSimMs,
+      sessionSizeMb: bytesToMb(serializedSession.byteLength),
+      resultSizeMb: bytesToMb(serializedResult.byteLength),
       heapDeltaMb: bytesToMb(Math.max(0, memNow.heapUsed - heapStart)),
       rssMb: bytesToMb(memNow.rss),
       status: 'OK',
@@ -242,17 +370,18 @@ async function runSingleTier(rowsPerSide: number): Promise<BenchmarkRow> {
   } catch (err) {
     const memNow = process.memoryUsage();
     return {
+      dataset,
       rowsPerSide,
       totalInputRows: rowsPerSide * 2,
-      rawCsvMb: bytesToMb(totalBytes),
+      rawCsvMb: bytesToMb(generated.totalBytes),
       readFileMs: -1,
       parseMs: -1,
       mergeMs: -1,
       dryRunMs: -1,
       reconcileMs: -1,
-      structuredCloneSessionMs: -1,
-      sessionSerializeMb: -1,
-      resultSerializeMb: -1,
+      saveIdbSimMs: -1,
+      sessionSizeMb: -1,
+      resultSizeMb: -1,
       heapDeltaMb: bytesToMb(Math.max(0, memNow.heapUsed - heapStart)),
       rssMb: bytesToMb(memNow.rss),
       status: `ERROR: ${err instanceof Error ? err.message : String(err)}`,
@@ -260,27 +389,100 @@ async function runSingleTier(rowsPerSide: number): Promise<BenchmarkRow> {
   }
 }
 
+function runIsolatedChild(dataset: DatasetKind, rowsPerSide: number): BenchmarkRow {
+  const heapCapMb = Number(process.env.PGR_BENCH_HEAP_MB || '2048');
+  const timeoutMs = Number(process.env.PGR_BENCH_TIMEOUT_MS || '90000');
+  const scriptPath = process.argv[1];
+
+  const child = spawnSync(
+    process.execPath,
+    [
+      `--max-old-space-size=${heapCapMb}`,
+      '--expose-gc',
+      scriptPath,
+      `--single-dataset=${dataset}`,
+      `--single-rows=${rowsPerSide}`,
+    ],
+    {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    }
+  );
+
+  const lines = (child.stdout || '').trim().split('\n');
+  const jsonLine = [...lines].reverse().find((l) => l.startsWith('BENCH_JSON:'));
+  if (jsonLine) {
+    return JSON.parse(jsonLine.slice('BENCH_JSON:'.length)) as BenchmarkRow;
+  }
+
+  const stderrSummary = (child.stderr || '')
+    .split('\n')
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(' | ');
+  const failureReason =
+    child.error?.message.includes('ETIMEDOUT') || child.signal === 'SIGTERM'
+      ? `TIMEOUT (${Math.round(timeoutMs / 1000)}s limit exceeded — simulates browser long-task/tab freeze)`
+      : stderrSummary.includes('heap out of memory') || stderrSummary.includes('Allocation failed')
+        ? `OOM CRASH (exceeded ${heapCapMb} MB V8 heap — simulates browser Aw, Snap! tab crash)`
+        : `PROCESS_EXIT_${child.status ?? child.signal}: ${stderrSummary || 'Unknown failure'}`;
+
+  return {
+    dataset,
+    rowsPerSide,
+    totalInputRows: rowsPerSide * 2,
+    rawCsvMb: -1,
+    readFileMs: -1,
+    parseMs: -1,
+    mergeMs: -1,
+    dryRunMs: -1,
+    reconcileMs: -1,
+    saveIdbSimMs: -1,
+    sessionSizeMb: -1,
+    resultSizeMb: -1,
+    heapDeltaMb: -1,
+    rssMb: -1,
+    status: failureReason,
+  };
+}
+
 async function main() {
-  console.log('=== PGR Reconciliation Scale & Memory Benchmark ===');
+  const args = process.argv.slice(2);
+  const singleDatasetArg = args.find((a) => a.startsWith('--single-dataset='));
+  const singleRowsArg = args.find((a) => a.startsWith('--single-rows='));
+
+  if (singleDatasetArg && singleRowsArg) {
+    const dataset = singleDatasetArg.split('=')[1] as DatasetKind;
+    const rows = Number(singleRowsArg.split('=')[1]);
+    const row = await runSingleTier(dataset, rows);
+    console.log(`BENCH_JSON:${JSON.stringify(row)}`);
+    return;
+  }
+
+  const heapCapMb = Number(process.env.PGR_BENCH_HEAP_MB || '2048');
+  console.log('=== PGR Reconciliation Scale & Memory Benchmark (Isolated Subprocesses) ===');
   console.log(
-    `Runtime: Node ${process.version} (V8 ${process.versions.v8}) | OS: ${os.platform()} ${os.arch()} | Total RAM: ${bytesToMb(os.totalmem())} MB | CPUs: ${os.cpus().length}`
+    `Runtime: Node ${process.version} (V8 ${process.versions.v8}) | OS: ${os.platform()} ${os.arch()} | Host RAM: ${bytesToMb(os.totalmem())} MB | Per-tier V8 Heap Cap: ${heapCapMb} MB`
   );
   console.log(
-    'Note: IndexedDB persistence cost in Node is approximated via V8 structuredClone + v8.serialize payload bytes (browser IndexedDB adds disk transaction I/O on top).\n'
+    'Note: IndexedDB persistence in Node is simulated via V8 structuredClone + v8.serialize payload bytes (browser IndexedDB adds disk transaction commit time & quota checks).\n'
   );
 
+  const datasets: DatasetKind[] = ['synthetic', 'anonymized'];
   const tiers = [10_000, 50_000, 100_000, 200_000];
-  const results: BenchmarkRow[] = [];
 
-  for (const tier of tiers) {
-    const row = await runSingleTier(tier);
-    results.push(row);
-    console.log(
-      `[${tier.toLocaleString('en-US')} rows/side | total ${row.totalInputRows.toLocaleString('en-US')} rows | CSV ${row.rawCsvMb} MB] => ` +
-        `read=${row.readFileMs}ms parse=${row.parseMs}ms merge=${row.mergeMs}ms dryRun=${row.dryRunMs}ms reconcile=${row.reconcileMs}ms ` +
-        `cloneSession=${row.structuredCloneSessionMs}ms | sessionSize=${row.sessionSerializeMb}MB resultSize=${row.resultSerializeMb}MB ` +
-        `heapDelta=${row.heapDeltaMb}MB rss=${row.rssMb}MB | ${row.status}`
-    );
+  for (const dataset of datasets) {
+    console.log(`\n--- Dataset: ${dataset.toUpperCase()} ---`);
+    for (const tier of tiers) {
+      const row = runIsolatedChild(dataset, tier);
+      console.log(
+        `[${row.rowsPerSide.toLocaleString('en-US')} rows/side | total ${row.totalInputRows.toLocaleString('en-US')} | CSV ${row.rawCsvMb} MB] => ` +
+          `read=${row.readFileMs}ms parse=${row.parseMs}ms merge=${row.mergeMs}ms dryRun=${row.dryRunMs}ms reconcile=${row.reconcileMs}ms ` +
+          `saveIdbSim=${row.saveIdbSimMs}ms | sessionSize=${row.sessionSizeMb}MB resultSize=${row.resultSizeMb}MB ` +
+          `heapDelta=${row.heapDeltaMb}MB rss=${row.rssMb}MB | ${row.status}`
+      );
+    }
   }
 }
 

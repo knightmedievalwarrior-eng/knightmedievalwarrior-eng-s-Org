@@ -38,6 +38,8 @@ interface ColumnMappingPanelProps {
   dryRunReport: DryRunValidationReport;
   mappingConfirmed: boolean;
   isReconciling: boolean;
+  isBusy?: boolean;
+  scaleBlocked?: boolean;
   onConfirmMapping: () => void;
   onChangeMapping: (next: ColumnMapping) => void;
   onChangeTolerance: (satang: number) => void;
@@ -134,6 +136,8 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
   dryRunReport,
   mappingConfirmed,
   isReconciling,
+  isBusy = false,
+  scaleBlocked = false,
   onConfirmMapping,
   onChangeMapping,
   onChangeTolerance,
@@ -529,19 +533,29 @@ export const ColumnMappingPanel: React.FC<ColumnMappingPanelProps> = ({
 
             <button
               type="button"
-              disabled={!dryRunReport.canReconcile || mappingConfirmed || isReconciling}
+              disabled={
+                !dryRunReport.canReconcile ||
+                mappingConfirmed ||
+                isReconciling ||
+                isBusy ||
+                scaleBlocked
+              }
               onClick={onConfirmMapping}
               className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                mappingConfirmed && dryRunReport.canReconcile
+                mappingConfirmed && dryRunReport.canReconcile && !scaleBlocked
                   ? 'bg-emerald-700 text-white opacity-90 cursor-default'
                   : 'bg-blue-700 text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300'
               }`}
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
-                {mappingConfirmed && dryRunReport.canReconcile
-                  ? 'ยืนยัน Mapping แล้ว'
-                  : 'ยืนยัน Mapping และเริ่มกระทบยอด'}
+                {scaleBlocked
+                  ? 'ข้อมูลเกินขีดจำกัด (กรุณาแบ่งไฟล์)'
+                  : isReconciling || isBusy
+                    ? 'กำลังประมวลผล...'
+                    : mappingConfirmed && dryRunReport.canReconcile
+                      ? 'ยืนยัน Mapping แล้ว'
+                      : 'ยืนยัน Mapping และเริ่มกระทบยอด'}
               </span>
             </button>
           </div>

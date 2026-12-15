@@ -13,6 +13,7 @@
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test": "vitest run",
+    "benchmark": "esbuild scripts/benchmark.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/benchmark.mjs && node node_modules/.cache/benchmark.mjs",
     "check": "npm run lint && npm test && npm run build"
   },
   "dependencies": {

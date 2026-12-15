@@ -474,7 +474,18 @@ export interface ReconcileResult {
   warnings: RowWarning[];
 }
 
-export type AppErrorStage = 'parse' | 'reconcile' | 'restore' | 'persist';
+export type AppErrorStage = 'parse' | 'reconcile' | 'restore' | 'persist' | 'guard';
+
+export type ProcessingStage = 'read' | 'parse' | 'merge' | 'reconcile' | 'save';
+
+export interface ProcessingProgress {
+  active: boolean;
+  stage: ProcessingStage;
+  label: string;
+  detail?: string;
+  percent?: number;
+  cancellable: boolean;
+}
 
 export interface AppError {
   stage: AppErrorStage;

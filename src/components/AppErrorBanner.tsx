@@ -19,6 +19,7 @@ const STAGE_LABELS: Record<AppErrorStage, string> = {
   reconcile: 'ขั้นตอนประมวลผลกระทบยอด (Reconcile)',
   restore: 'ขั้นตอนกู้คืนข้อมูล (IndexedDB Restore)',
   persist: 'ขั้นตอนบันทึกข้อมูล (IndexedDB Persist)',
+  guard: 'ตรวจสอบขนาดไฟล์/หน่วยความจำ (Guard)',
 };
 
 export const AppErrorBanner: React.FC<AppErrorBannerProps> = ({
@@ -65,7 +66,13 @@ export const AppErrorBanner: React.FC<AppErrorBannerProps> = ({
 
             <p className="text-sm font-medium text-red-950">{error.message}</p>
 
-            {error.stage !== 'persist' && (
+            {error.stage === 'guard' && (
+              <p className="text-xs text-red-800">
+                ระบบหยุดก่อนอ่านไฟล์ทั้งหมดเข้าหน่วยความจำเพื่อป้องกันแท็บเบราว์เซอร์ค้างหรือปิดตัวเอง — แนะนำให้แบ่งไฟล์เป็นช่วงสัปดาห์/เดือน หรือแยกตามแพลตฟอร์ม
+              </p>
+            )}
+
+            {error.stage !== 'persist' && error.stage !== 'guard' && (
               <p className="text-xs text-red-800">
                 ระบบได้ล้างผลลัพธ์เก่าออกแล้วเพื่อป้องกันข้อมูลค้างที่อาจไม่ตรงกับไฟล์ล่าสุด
               </p>
