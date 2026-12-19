@@ -1,0 +1,4 @@
+Platform,Currency,Statement Date,Statement ID,Event ID,Order ID,Seller SKU,Sales,Refunds,Total Fees,Net,Payout,Opening Balance,Closing Balance,COGS
+TikTok Shop,USD,2026-01-31,TT-JAN,T-01,1001,TOTE,48.00,0,-4.00,44.00,44.00,0,0,31.00
+TikTok Shop,USD,2026-02-03,TT-FEB,T-02,1001,TOTE,0,-16.00,0,-16.00,0,0,-16.00,
+Shopify,USD,2026-02-03,SH-FEB,S-01,1001,CAP,35.00,0,-1.50,33.50,33.50,0,0,12.00
